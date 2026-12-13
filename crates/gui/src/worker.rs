@@ -1,0 +1,90 @@
+//! Background jobs (load, render, export) on their own threads, reporting back over a channel.
+//! The UI thread never blocks on audio work.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use atmosify_core::{EngineKind, Layout, ParamValues, RoomProfile, Scene};
+use atmosify_engine::export::{self, ExportOptions};
+use atmosify_engine::playback::PlayBuf;
+use atmosify_engine::session::{self, RenderReport};
+use atmosify_engine::{Progress, Target, Track};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+
+/// A finished render, without its planar audio (moved into the play buffers).
+pub struct RenderInfo {
+    #[allow(dead_code)] // kept for the window title / future multi-output views
+    pub target: Target,
+    pub out_layout: Layout,
+    pub scene_layout: Layout,
+    pub scene: Scene,
+    pub report: RenderReport,
+}
+
+pub struct RenderDone {
+    pub info: Arc<RenderInfo>,
+    pub a: Arc<PlayBuf>,
+    pub b: Arc<PlayBuf>,
+}
+
+pub enum Msg {
+    Loaded { seq: u64, result: Result<Arc<Track>, String> },
+    Rendered { seq: u64, result: Result<RenderDone, String> },
+    Exported(Result<Vec<PathBuf>, String>),
+}
+
+pub struct Worker {
+    tx: Sender<Msg>,
+    pub rx: Receiver<Msg>,
+    ctx: eframe::egui::Context,
+}
+
+fn err_text(e: anyhow::Error) -> String {
+    if e.downcast_ref::<atmosify_engine::progress::Cancelled>().is_some() { "cancelled".into() } else { format!("{e:#}") }
+}
+
+impl Worker {
+    pub fn new(ctx: eframe::egui::Context) -> Worker {
+        let (tx, rx) = unbounded();
+        Worker { tx, rx, ctx }
+    }
+
+    pub fn load(&self, seq: u64, path: PathBuf, progress: Arc<Progress>) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = Track::load(&path, &progress).map(Arc::new).map_err(err_text);
+            let _ = tx.send(Msg::Loaded { seq, result });
+            ctx.request_repaint();
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(&self, seq: u64, track: Arc<Track>, params: ParamValues, engine: EngineKind, target: Target, room: RoomProfile, progress: Arc<Progress>) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = session::render_for(&track, &params, engine, &target, &room, &progress)
+                .map(|mut r| {
+                    let rate = track.rate();
+                    let b = Arc::new(PlayBuf::from_planar(&std::mem::take(&mut r.b), rate));
+                    let a = Arc::new(PlayBuf::from_planar(&std::mem::take(&mut r.a), rate));
+                    RenderDone {
+                        info: Arc::new(RenderInfo { target: r.target, out_layout: r.out_layout, scene_layout: r.scene_layout, scene: r.scene, report: r.report }),
+                        a,
+                        b,
+                    }
+                })
+                .map_err(err_text);
+            let _ = tx.send(Msg::Rendered { seq, result });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn export(&self, track: Arc<Track>, params: ParamValues, engine: EngineKind, opts: ExportOptions, progress: Arc<Progress>) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = export::export(&track, &params, engine, &opts, &progress).map_err(err_text);
+            let _ = tx.send(Msg::Exported(result));
+            ctx.request_repaint();
+        });
+    }
+}

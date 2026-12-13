@@ -1,0 +1,74 @@
+# Living room / RX-V6A (DESIGN §2.2, D13).
+# Positions are ADM Cartesian: x left→right, y back→front, z ear level→ceiling.
+# Starting values; measure and refine later (YPAO distances, a tape measure).
+
+id = "living-room-v6a"
+name = "Living room · RX-V6A"
+description = """
+Klipsch Reference Premiere II system on a Yamaha RX-V6A (5.1.2). Live from the Linux PC as
+5.1.2-RH: plain 7.1 PCM whose backs drive the rear-height RP-500SAs (V6A in Straight).
+Front heights only light up from an Atmos bitstream (AWS MediaConvert, §13.3)."""
+
+# AVR bass-management crossover for "Small" speakers. Still to read off the V6A
+# (Setup → Speaker → Crossover); heights are never high-passed above it.
+# crossover_hz = 80
+height_hpf_hz = 110
+
+[live]
+device = "auto"          # or e.g. "hw:1,7"
+monitor_name = "S90H"    # the V6A passes the TV's EDID name through
+layout = "5.1.2-rh"
+
+[[speakers]]
+label = "L"
+model = "RP-500M II"
+pos = [-1.0, 1.0, 0.0]
+notes = "Small (YPAO); bass to the sub"
+
+[[speakers]]
+label = "R"
+model = "RP-500M II"
+pos = [1.0, 1.0, 0.0]
+
+[[speakers]]
+label = "C"
+model = "RP-504C II"
+pos = [0.0, 1.0, 0.0]
+
+[[speakers]]
+label = "LFE"
+model = "R-120SW"
+notes = "29–120 Hz ±3 dB. LFE off by default for music; the AVR bass-manages"
+
+[[speakers]]
+label = "Ls"
+model = "RP-502S II"
+pos = [-1.0, -0.45, 0.0]
+notes = "WDST: already diffuse, so default envelopment is lower"
+
+[[speakers]]
+label = "Rs"
+model = "RP-502S II"
+pos = [1.0, -0.45, 0.0]
+
+[[speakers]]
+label = "Lfh"
+model = "RP-500SA II"
+pos = [-1.0, 1.0, 0.7]
+notes = "High on the front wall (Front Presence = Front Height). Atmos bitstreams / V6A upmixers only"
+
+[[speakers]]
+label = "Rfh"
+model = "RP-500SA II"
+pos = [1.0, 1.0, 0.7]
+
+[[speakers]]
+label = "Lrh"
+model = "RP-500SA (1st gen)"
+pos = [-1.0, -1.0, 0.7]
+notes = "High on the rear wall; wired to the surround-back terminals. Live via 7.1 PCM in Straight"
+
+[[speakers]]
+label = "Rrh"
+model = "RP-500SA (1st gen)"
+pos = [1.0, -1.0, 0.7]

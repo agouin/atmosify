@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/dsp", "crates/engine", "crates/cli", "crates/gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+atmosify-core = { path = "crates/core" }
+atmosify-dsp = { path = "crates/dsp" }
+atmosify-engine = { path = "crates/engine" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+rayon = "1"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+arc-swap = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+realfft = "3"
+rubato = "5"
+ebur128 = "0.1"
+alsa = "0.12"
+blake3 = "1"
+directories = "6"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "system_fonts", "clipboard", "persistence"] }
+rfd = "0.18"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+debug = "line-tables-only"

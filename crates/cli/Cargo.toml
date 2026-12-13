@@ -1,0 +1,19 @@
+[package]
+name = "atmosify-cli"
+description = "The `atmosify` command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "atmosify"
+path = "src/main.rs"
+
+[dependencies]
+atmosify-core.workspace = true
+atmosify-engine.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true

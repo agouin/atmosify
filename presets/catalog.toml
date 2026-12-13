@@ -1,0 +1,95 @@
+# The strategy list (DESIGN §9.3): named points in the one engine's parameter space.
+# Sparse over Balanced. `engine = "classic-matrix"` selects the reference engine.
+
+[[preset]]
+id = "room-fill"
+name = "Room Fill"
+description = "Ambience-only upmix (≈ a better Dolby Surround upmixer)."
+[preset.values]
+immersion = 0.6
+azimuth_warp = 0.0
+center = "Subtle"
+ambience = 1.5
+ambience_height_share = 0.35
+height_air = 0.15
+direct_elevation = 0.0
+mirror_amount = 0.0
+director_depth = 0.0
+motion = 0.0
+
+[[preset]]
+id = "stage"
+name = "Stage"
+description = "Band on a front stage including front heights; hall around and above."
+[preset.values]
+azimuth_warp = 0.1
+front_width = 90.0
+ambience = 1.2
+ambience_height_share = 0.5
+height_air = 0.4
+direct_elevation = 0.15
+lift_cymbals = 0.5
+mirror_amount = 0.0
+
+[[preset]]
+id = "in-the-band"
+name = "In the Band"
+description = "Instruments wrap around you; vocals, bass and kick pinned front."
+[preset.values]
+immersion = 0.9
+azimuth_warp = 1.0
+front_width = 100.0
+center = "Focused"
+stem_anchor = 0.1
+surround_level = 0.0
+mirror_amount = 0.0
+
+[[preset]]
+id = "vocal-spotlight"
+name = "Vocal Spotlight"
+description = "Dry vocal in C; its reverb lifted overhead; instruments widened."
+[preset.values]
+center = "Discrete"
+lift_vocal_reverb = 1.0
+front_width = 95.0
+azimuth_warp = 0.3
+
+[[preset]]
+id = "mirror-accents"
+name = "Mirror + Accents"
+description = "Front L/R mirrored to the surrounds; elements or moments lifted for accent."
+[preset.values]
+mirror_amount = 1.0
+mirror_mode = "decorrelated"
+accents = true
+
+[[preset]]
+id = "dome"
+name = "Dome"
+description = "Diffuse overhead field, pads overhead, slow drift."
+[preset.values]
+ambience_height_share = 0.8
+direct_elevation = 0.3
+height_air = 0.5
+height_level = -1.0
+motion = 0.15
+
+[[preset]]
+id = "director"
+name = "Director"
+description = "Section-aware dynamics on top of Balanced (needs the structure analysis)."
+[preset.values]
+director_depth = 1.0
+
+[[preset]]
+id = "classic-matrix"
+name = "Classic Matrix"
+description = "Pro Logic II–style matrix reference engine, for A/B comparison."
+engine = "classic-matrix"
+[preset.values]
+
+[[preset]]
+id = "manual"
+name = "Manual"
+description = "Place every layer yourself (per-layer overrides arrive with stems)."
+[preset.values]

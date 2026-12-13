@@ -1,0 +1,58 @@
+# Character anchors (DESIGN §9.2). Initial guesses, to be tuned by listening.
+# Values are sparse over the parameter schema's defaults, which *are* Balanced.
+# Percent knobs are stored as fractions (0.5 = 50 %). Levels in dB.
+
+[max-faithful]
+name = "Max Faithful"
+description = "Original image up front; ambience wraps gently. Room-fill upmix."
+character = 0.0
+[max-faithful.values]
+immersion = 0.2
+azimuth_warp = 0.0
+front_width = 60.0
+center = "Phantom"
+direct_elevation = 0.0
+surround_level = -6.0
+height_level = -9.0
+height_air = 0.1
+ambience = 0.8
+ambience_height_share = 0.25
+stem_anchor = 1.0
+mirror_amount = 0.0
+director_depth = 0.0
+motion = 0.0
+accents = false
+separation_character = 1.0
+lfe = "Off"
+punch = 0.0
+
+[balanced]
+name = "Balanced"
+description = "Halfway: a clearly immersive stage with tasteful section dynamics. The default."
+character = 0.5
+[balanced.values]
+
+[max-wow]
+name = "Max Wow"
+description = "Inside the band; the mix evolves by section."
+character = 1.0
+[max-wow.values]
+immersion = 1.0
+azimuth_warp = 1.0
+front_width = 110.0
+center = "Focused"
+direct_elevation = 0.15
+surround_level = 0.0
+height_level = 0.0
+height_air = 0.6
+ambience = 1.5
+ambience_height_share = 0.6
+stem_anchor = 0.1
+mirror_amount = 0.3
+director_depth = 1.0
+motion = 0.7
+accents = true
+separation_character = 0.0
+lfe = "Derived"
+lfe_level = -6.0
+punch = 0.2

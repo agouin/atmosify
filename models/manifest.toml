@@ -1,0 +1,24 @@
+# Separation / MIR model registry (DESIGN §8.3a, D4). Phase 2.
+# Weights are never bundled: the user downloads them explicitly into
+# ~/.local/share/atmosify/models/, verified against sha256 below.
+# Fill in url/sha256/license when the S4 spike (ort + CUDA on the 5090) picks the exports.
+
+[[model]]
+id = "htdemucs_ft"
+kind = "separator"
+stems = ["vocals", "drums", "bass", "other"]
+rate = 44100
+format = "onnx"
+url = ""
+sha256 = ""
+license = "MIT (Demucs); check the ONNX export's terms"
+
+[[model]]
+id = "htdemucs_6s"
+kind = "separator"
+stems = ["vocals", "drums", "bass", "guitar", "piano", "other"]
+rate = 44100
+format = "onnx"
+url = ""
+sha256 = ""
+license = "MIT (Demucs); check the ONNX export's terms"

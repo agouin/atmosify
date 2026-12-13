@@ -1,0 +1,11 @@
+[package]
+name = "atmosify-dsp"
+description = "Atmosify DSP building blocks: STFT, PAE, filters, decorrelators, dynamics, loudness helpers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+realfft.workspace = true
+rayon.workspace = true

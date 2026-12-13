@@ -1,0 +1,62 @@
+//! Look and feel: a dark, low-glare theme for a living-room PC, with role colours shared by the
+//! room view, meters and legend.
+
+use atmosify_core::Role;
+use eframe::egui::{self, Color32, Stroke, Theme, Visuals};
+
+pub const ACCENT: Color32 = Color32::from_rgb(0x4f, 0xc3, 0xc7);
+pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x1f, 0x4f, 0x52);
+pub const WARN: Color32 = Color32::from_rgb(0xe8, 0xb0, 0x4a);
+pub const ERROR: Color32 = Color32::from_rgb(0xe8, 0x5c, 0x5c);
+pub const MODIFIED: Color32 = Color32::from_rgb(0xf0, 0xa8, 0x3c);
+pub const MUTED: Color32 = Color32::from_gray(120);
+pub const EAR: Color32 = Color32::from_rgb(0x8f, 0xa8, 0xc8);
+pub const HEIGHT: Color32 = Color32::from_rgb(0xb6, 0x8c, 0xe0);
+pub const A_COLOR: Color32 = Color32::from_rgb(0xc8, 0xc8, 0xc8);
+
+pub fn role_color(r: Role) -> Color32 {
+    match r {
+        Role::Low => Color32::from_rgb(0xa0, 0x70, 0x40),
+        Role::Direct => Color32::from_rgb(0x4f, 0xc3, 0xc7),
+        Role::Air => Color32::from_rgb(0xf0, 0xe0, 0x80),
+        Role::Ambience => Color32::from_rgb(0x70, 0xc0, 0x70),
+        Role::Mirror => Color32::from_rgb(0xe0, 0x80, 0xb0),
+        Role::Lfe => Color32::from_rgb(0xe0, 0x50, 0x50),
+        Role::Matrix => Color32::from_rgb(0xe0, 0x98, 0x40),
+    }
+}
+
+pub fn role_name(r: Role) -> &'static str {
+    match r {
+        Role::Low => "low (pinned)",
+        Role::Direct => "direct",
+        Role::Air => "air > 8 kHz",
+        Role::Ambience => "ambience",
+        Role::Mirror => "mirror",
+        Role::Lfe => "LFE",
+        Role::Matrix => "matrix",
+    }
+}
+
+pub fn apply(ctx: &egui::Context) {
+    ctx.set_theme(Theme::Dark);
+    let mut v = Visuals::dark();
+    v.selection.bg_fill = ACCENT_DIM;
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.panel_fill = Color32::from_gray(22);
+    v.window_fill = Color32::from_gray(26);
+    v.extreme_bg_color = Color32::from_gray(14);
+    v.faint_bg_color = Color32::from_gray(30);
+    v.widgets.inactive.bg_fill = Color32::from_gray(44);
+    v.widgets.inactive.weak_bg_fill = Color32::from_gray(38);
+    v.widgets.hovered.bg_fill = Color32::from_gray(58);
+    v.widgets.active.bg_fill = ACCENT_DIM;
+    v.slider_trailing_fill = true;
+    ctx.set_visuals_of(Theme::Dark, v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 5.0);
+        s.spacing.slider_width = 150.0;
+        s.spacing.button_padding = egui::vec2(8.0, 3.0);
+    });
+}
