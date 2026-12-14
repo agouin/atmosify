@@ -22,6 +22,10 @@ pub enum Role {
     Lfe,
     /// Classic Matrix reference engine.
     Matrix,
+    /// The sustained, harmonic part of a stem's direct sound (HPSS): "pads" (Phase 2).
+    Pad,
+    /// What the separator didn't assign to any stem (mix − Σ stems). Stays at the front pair.
+    Residual,
 }
 
 /// Which channel of which stereo layer feeds an object.
@@ -51,6 +55,9 @@ pub struct ObjectFx {
     /// Route only to the LFE channel (bypasses the panner).
     #[serde(default)]
     pub lfe_only: bool,
+    /// 0..1 de-esser depth (extracted vocals sent around and above, §2.2: horn tweeters).
+    #[serde(default)]
+    pub deess: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,6 +86,10 @@ pub struct AudioObject {
     /// power-normalises them as they converge (two coherent copies at one point would be +3 dB).
     #[serde(default)]
     pub link: Option<u32>,
+    /// Layer group for per-layer overrides, meters and colours: a stem name ("vocals", "drums",
+    /// "bass", "other", …, "residual") or, without stems, "direct" / "ambience" / "low" / "air".
+    #[serde(default)]
+    pub group: String,
 }
 
 impl AudioObject {
@@ -91,7 +102,18 @@ impl AudioObject {
             blocks: vec![ObjectBlock { start: 0, dur: u64::MAX, pos, size: 0.0, gain_db, interp: 0 }],
             fx: ObjectFx::default(),
             link: None,
+            group: String::new(),
         }
+    }
+
+    pub fn in_group(mut self, g: &str) -> Self {
+        self.group = g.to_string();
+        self
+    }
+
+    /// Silent for the whole song (every block at −∞).
+    pub fn silent(&self) -> bool {
+        self.blocks.iter().all(|b| b.gain_db <= -120.0)
     }
 
     pub fn with_fx(mut self, fx: ObjectFx) -> Self {

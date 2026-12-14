@@ -34,6 +34,11 @@ pub fn pink_noise(len: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
+/// Power floor for envelope ratios (≈ −200 dBFS).
+pub(crate) fn biquad_floor() -> f32 {
+    1e-20
+}
+
 pub fn rms(x: &[f32]) -> f32 {
     if x.is_empty() {
         return 0.0;

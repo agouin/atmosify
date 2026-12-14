@@ -20,21 +20,25 @@ motion = 0.0
 [[preset]]
 id = "stage"
 name = "Stage"
-description = "Band on a front stage including front heights; hall around and above."
+description = "Band on a front stage including front heights; hall around and above. Stems: vocal focused in C, cymbals and pads lifted."
 [preset.values]
 azimuth_warp = 0.1
 front_width = 90.0
+center = "Focused"
 ambience = 1.2
 ambience_height_share = 0.5
 height_air = 0.4
 direct_elevation = 0.15
 lift_cymbals = 0.5
+lift_pads = 0.4
+lift_vocal_reverb = 0.5
+stem_anchor = 0.5
 mirror_amount = 0.0
 
 [[preset]]
 id = "in-the-band"
 name = "In the Band"
-description = "Instruments wrap around you; vocals, bass and kick pinned front."
+description = "Instruments wrap around you; vocals, bass and kick pinned front. Best with stems."
 [preset.values]
 immersion = 0.9
 azimuth_warp = 1.0
@@ -42,36 +46,44 @@ front_width = 100.0
 center = "Focused"
 stem_anchor = 0.1
 surround_level = 0.0
+lift_pads = 0.2
 mirror_amount = 0.0
+accents = true
 
 [[preset]]
 id = "vocal-spotlight"
 name = "Vocal Spotlight"
-description = "Dry vocal in C; its reverb lifted overhead; instruments widened."
+description = "Dry vocal in C; its reverb lifted overhead; instruments widened. Needs stems (else acts as Focused)."
 [preset.values]
+immersion = 0.6
 center = "Discrete"
 lift_vocal_reverb = 1.0
 front_width = 95.0
 azimuth_warp = 0.3
+deesser = true
 
 [[preset]]
 id = "mirror-accents"
 name = "Mirror + Accents"
-description = "Front L/R mirrored to the surrounds; elements or moments lifted for accent."
+description = "Front L/R mirrored to the surrounds (with stems: the instruments, not the vocal); elements lifted for accent (crashes, instrumental passages)."
 [preset.values]
 mirror_amount = 1.0
 mirror_mode = "decorrelated"
 accents = true
+accent_mode = "copy"
 
 [[preset]]
 id = "dome"
 name = "Dome"
-description = "Diffuse overhead field, pads overhead, slow drift."
+description = "Diffuse overhead field, pads and vocal reverb overhead, slow drift (drift: Phase 3)."
 [preset.values]
 ambience_height_share = 0.8
 direct_elevation = 0.3
 height_air = 0.5
 height_level = -1.0
+lift_pads = 0.8
+lift_vocal_reverb = 0.7
+lift_cymbals = 0.5
 motion = 0.15
 
 [[preset]]
@@ -91,5 +103,5 @@ engine = "classic-matrix"
 [[preset]]
 id = "manual"
 name = "Manual"
-description = "Place every layer yourself (per-layer overrides arrive with stems)."
+description = "Balanced, as a base for placing layers yourself in the per-layer panel (position, width, anchor, gain, filters)."
 [preset.values]

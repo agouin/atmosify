@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atmosify_core::project::{ExportSettings, Project};
-use atmosify_core::{EngineKind, Layout, ParamSchema, ParamValues, Preset, PresetLibrary, RoomProfile, Value};
+use atmosify_core::{EngineKind, LayerOverride, Layout, ParamSchema, ParamValues, Preset, PresetLibrary, RoomProfile, Value};
 use atmosify_engine::export::{Bits, ExportOptions, FileFormat};
 use atmosify_engine::hdmi::{self, HdmiPcm};
 use atmosify_engine::playback::{OutputDevice, PlayBuf, Player};
-use atmosify_engine::{Progress, Target, Track, ingest, journal};
+use atmosify_engine::separate::{self, Device, SepPlan};
+use atmosify_engine::stems::StemData;
+use atmosify_engine::{Progress, SceneEdits, Target, Track, ingest, journal};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +59,7 @@ impl Output {
 
 /// Settings persisted between sessions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub output: Output,
     pub hdmi_device: String,
@@ -67,6 +70,8 @@ pub struct Settings {
     pub export_dir: Option<PathBuf>,
     pub last_dir: Option<PathBuf>,
     pub room_side_view: bool,
+    /// Where stem separation runs.
+    pub sep_device: Device,
 }
 
 impl Default for Settings {
@@ -81,6 +86,7 @@ impl Default for Settings {
             export_dir: None,
             last_dir: None,
             room_side_view: false,
+            sep_device: Device::Auto,
         }
     }
 }
@@ -100,6 +106,19 @@ pub struct Dialogs {
     pub preset_name: String,
     pub settings: bool,
     pub about_qa: bool,
+    pub models: bool,
+}
+
+/// Neural stems for the loaded song (Phase 2).
+#[derive(Clone)]
+pub enum SepStatus {
+    /// Use stems is off, or nothing loaded.
+    Off,
+    /// No separation model is installed.
+    NoModel,
+    Running(SepPlan, Arc<Progress>),
+    Ready(Arc<StemData>),
+    Failed(String),
 }
 
 pub struct App {
@@ -149,6 +168,12 @@ pub struct App {
     pub resume_after_render: bool,
     /// Knob edits not yet journaled: one entry per knob once the edit settles, not per frame.
     pending_journal: std::collections::BTreeMap<String, Value>,
+    /// Per-layer overrides and accent rules (saved with the project).
+    pub edits: SceneEdits,
+    pub sep_gen: u64,
+    pub sep: SepStatus,
+    /// The layer group open in the per-layer panel.
+    pub layer_sel: Option<String>,
 }
 
 const SETTINGS_KEY: &str = "atmosify-settings";
@@ -218,6 +243,10 @@ impl App {
             dialogs: Dialogs { snapshot_slider: 0.5, ..Default::default() },
             resume_after_render: false,
             pending_journal: Default::default(),
+            edits: SceneEdits::default(),
+            sep_gen: 0,
+            sep: SepStatus::Off,
+            layer_sel: None,
         };
         if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
             app.open(path);
@@ -252,6 +281,13 @@ impl App {
         if path.extension().is_some_and(|e| e == "toml") && path.to_string_lossy().ends_with(".atmosify.toml") {
             return self.load_project(path);
         }
+        // A plain song starts without per-layer edits (projects restore theirs after this).
+        self.edits.overrides = Default::default();
+        self.layer_sel = None;
+        self.open_audio(path);
+    }
+
+    fn open_audio(&mut self, path: PathBuf) {
         if let Some(p) = &self.load_progress {
             p.cancel();
         }
@@ -266,7 +302,81 @@ impl App {
         self.exported.clear();
         self.cursor_s = 0.0;
         self.loop_region = None;
+        self.cancel_separation();
+        self.sep = SepStatus::Off;
         self.worker.load(self.load_gen, path, progress);
+    }
+
+    // ── Stems ───────────────────────────────────────────────────────────────────
+
+    fn cancel_separation(&mut self) {
+        if let SepStatus::Running(_, p) = &self.sep {
+            p.cancel();
+        }
+    }
+
+    /// Start (or reuse) the separation the current knobs ask for. The DSP-only render plays
+    /// meanwhile; the stems take over when they arrive.
+    pub fn ensure_stems(&mut self) {
+        let Some(track) = self.track.clone() else { return };
+        if !self.params.b("use_stems") {
+            return;
+        }
+        let Some(plan) = separate::plan_for(&self.params.choice("separation_quality")) else {
+            self.sep = SepStatus::NoModel;
+            return;
+        };
+        match &self.sep {
+            SepStatus::Running(p, _) if *p == plan => return,
+            // A failure waits for Retry (or a quality change) instead of retrying on every edit.
+            SepStatus::Failed(_) => return,
+            _ => {}
+        }
+        if let Some(d) = track.stem_data().filter(|d| d.plan == plan) {
+            self.sep = SepStatus::Ready(d);
+            return;
+        }
+        self.cancel_separation();
+        self.sep_gen += 1;
+        let progress = Progress::new();
+        self.sep = SepStatus::Running(plan.clone(), progress.clone());
+        self.worker.separate(self.sep_gen, track, plan, self.settings.sep_device, progress);
+    }
+
+    pub fn retry_stems(&mut self) {
+        self.sep = SepStatus::Off;
+        self.ensure_stems();
+    }
+
+    /// Stems are present and in use for the current knobs.
+    pub fn stems_live(&self) -> bool {
+        self.params.b("use_stems") && self.track.as_ref().is_some_and(|t| t.stem_data().is_some())
+    }
+
+    // ── Per-layer edits ─────────────────────────────────────────────────────────
+
+    pub fn layer(&self, group: &str) -> LayerOverride {
+        self.edits.overrides.get(group).cloned().unwrap_or_default()
+    }
+
+    pub fn set_layer(&mut self, group: &str, o: LayerOverride) {
+        if self.layer(group) == o {
+            return;
+        }
+        *self.edits.overrides.entry(group) = o;
+        self.edits.overrides.prune();
+        self.pending_journal.insert(format!("layer.{group}"), Value::Choice(serde_json::to_string(&self.layer(group)).unwrap_or_default()));
+        self.mark_dirty();
+    }
+
+    pub fn set_accent(&mut self, i: usize, enabled: bool, amount: f32) {
+        let Some(a) = self.edits.accents.get_mut(i) else { return };
+        if a.enabled == enabled && (a.amount - amount).abs() < 1e-5 {
+            return;
+        }
+        a.enabled = enabled;
+        a.amount = amount;
+        self.mark_dirty();
     }
 
     // ── Presets & knobs ─────────────────────────────────────────────────────────
@@ -288,6 +398,7 @@ impl App {
             journal::preset(&t.hash, &p.id);
         }
         self.mark_dirty();
+        self.ensure_stems();
     }
 
     pub fn preset_name(&self) -> String {
@@ -301,6 +412,7 @@ impl App {
         self.character = t;
         self.params = self.lib.anchors.at(t);
         self.mark_dirty();
+        self.ensure_stems();
     }
 
     pub fn set_param(&mut self, id: &str, v: Value) {
@@ -310,6 +422,12 @@ impl App {
         self.pending_journal.insert(id.to_string(), v.clone());
         self.params.set(id, v);
         self.mark_dirty();
+        if id == "use_stems" || id == "separation_quality" {
+            if matches!(self.sep, SepStatus::Failed(_)) {
+                self.sep = SepStatus::Off;
+            }
+            self.ensure_stems();
+        }
     }
 
     pub fn is_modified(&self, id: &str) -> bool {
@@ -326,6 +444,7 @@ impl App {
     pub fn reset_params(&mut self) {
         self.params = self.preset_values.clone();
         self.mark_dirty();
+        self.ensure_stems();
     }
 
     pub fn save_preset(&mut self, name: &str) {
@@ -369,6 +488,8 @@ impl App {
             slider: self.dialogs.snapshot_slider,
             note: &self.dialogs.snapshot_note,
             params: &self.params,
+            layers: &self.edits.overrides,
+            stems: self.stems_live(),
         };
         match journal::snapshot(&snap) {
             Ok(p) => self.toast(format!("📌 Snapshot saved ({})", p.file_name().unwrap_or_default().to_string_lossy())),
@@ -402,7 +523,7 @@ impl App {
         let progress = Progress::new();
         self.render_progress = Some(progress.clone());
         let target = self.settings.output.target(&self.room);
-        self.worker.render(self.render_gen, track, self.params.clone(), self.engine, target, self.room.clone(), progress);
+        self.worker.render(self.render_gen, track, self.params.clone(), self.engine, target, self.room.clone(), self.edits.clone(), progress);
     }
 
     // ── Playback ────────────────────────────────────────────────────────────────
@@ -578,6 +699,7 @@ impl App {
             out_dir,
             room: self.room.clone(),
             preset_name: self.preset_name(),
+            edits: self.edits.clone(),
         };
         if opts.targets.is_empty() {
             return self.error("Pick at least one export target");
@@ -612,6 +734,8 @@ impl App {
                 bits: self.settings.export_bits,
                 out_dir: self.settings.export_dir.clone(),
             },
+            layers: self.edits.overrides.clone(),
+            accents: (self.edits.accents != atmosify_core::accents::builtin()).then(|| self.edits.accents.clone()),
         };
         match proj.save(&path) {
             Ok(()) => {
@@ -639,7 +763,10 @@ impl App {
                 self.settings.export_dir = proj.export.out_dir;
                 self.project_path = Some(path);
                 let input = proj.input.clone();
-                self.open(input);
+                self.edits.overrides = proj.layers.clone();
+                self.edits.accents = proj.accents.clone().unwrap_or_else(atmosify_core::accents::builtin);
+                self.layer_sel = None;
+                self.open_audio(input);
             }
             Err(e) => self.error(format!("Loading project: {e}")),
         }
@@ -680,6 +807,7 @@ impl App {
                             self.track = Some(t);
                             self.mark_dirty();
                             self.dirty_at = Some(Instant::now() - Duration::from_secs(1));
+                            self.ensure_stems();
                         }
                         Err(e) if e == "cancelled" => {}
                         Err(e) => self.error(format!("Opening: {e}")),
@@ -712,6 +840,18 @@ impl App {
                         }
                     }
                 }
+                Msg::Separated { seq, result } if seq == self.sep_gen => match result {
+                    Ok(d) => {
+                        self.toast(format!("Stems ready: {} {}", d.plan.describe(), if d.seconds > 0.0 { format!("on {} in {:.0} s", d.device, d.seconds) } else { "from the stem cache".into() }));
+                        self.sep = SepStatus::Ready(d);
+                        self.mark_dirty();
+                    }
+                    Err(e) if e == "cancelled" => {}
+                    Err(e) => {
+                        self.error(format!("Stems: {e}"));
+                        self.sep = SepStatus::Failed(e);
+                    }
+                },
                 Msg::Exported(res) => {
                     self.export_progress = None;
                     match res {
@@ -751,7 +891,7 @@ impl App {
         } else {
             self.meters.iter_mut().for_each(|m| *m *= 0.8);
         }
-        if self.load_progress.is_some() || self.render_progress.is_some() || self.export_progress.is_some() {
+        if self.load_progress.is_some() || self.render_progress.is_some() || self.export_progress.is_some() || matches!(self.sep, SepStatus::Running(..)) {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
         self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 12 } else { 5 }));

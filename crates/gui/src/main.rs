@@ -15,8 +15,9 @@ struct Gui(app::App, Option<Shot>);
 
 /// Debug hook: `ATMOSIFY_SCREENSHOT=/tmp/x.ppm atmosify-gui song.flac` waits until loading and
 /// rendering settle, writes a screenshot of the window (binary PPM) and exits.
-/// `ATMOSIFY_SHOT_PRESET`, `ATMOSIFY_SHOT_SIDE=1`, `ATMOSIFY_SHOT_DIALOG=settings|qa|snapshot`
-/// set up the state to capture.
+/// `ATMOSIFY_SHOT_PRESET`, `ATMOSIFY_SHOT_SIDE=1`, `ATMOSIFY_SHOT_DIALOG=settings|qa|snapshot|models`,
+/// `ATMOSIFY_SHOT_LAYER=vocals` (open that group in the per-layer panel), `ATMOSIFY_SHOT_OPEN=per-layer`
+/// (which knob groups start open) set up the state to capture.
 struct Shot {
     path: std::path::PathBuf,
     idle: u32,
@@ -26,7 +27,7 @@ struct Shot {
 
 impl Shot {
     fn tick(&mut self, ctx: &egui::Context, app: &app::App) {
-        let busy = app.load_progress.is_some() || app.render_progress.is_some() || app.dirty_at.is_some();
+        let busy = app.load_progress.is_some() || app.render_progress.is_some() || app.dirty_at.is_some() || matches!(app.sep, app::SepStatus::Running(..));
         self.idle = if busy { 0 } else { self.idle + 1 };
         if self.idle > 20 && !self.requested {
             self.requested = true;
@@ -130,10 +131,12 @@ fn main() -> eframe::Result {
                     app.select_preset(&p);
                 }
                 app.settings.room_side_view = std::env::var("ATMOSIFY_SHOT_SIDE").is_ok_and(|v| v == "1");
+                app.layer_sel = std::env::var("ATMOSIFY_SHOT_LAYER").ok();
                 match std::env::var("ATMOSIFY_SHOT_DIALOG").as_deref() {
                     Ok("settings") => app.dialogs.settings = true,
                     Ok("qa") => app.dialogs.about_qa = true,
                     Ok("snapshot") => app.dialogs.snapshot = true,
+                    Ok("models") => app.dialogs.models = true,
                     _ => {}
                 }
             }

@@ -1,12 +1,13 @@
 # Atmosify: Design Document
 
-> **Status:** Draft v0.8, for iteration · **Date:** 2026-12-13
+> **Status:** Draft v0.9, for iteration · **Date:** 2026-12-13
 > **One-liner:** A Linux desktop app (Rust) that turns stereo songs into immersive, Atmos-style multichannel playback and masters. It analyzes the song's structure, splits it into layers and places those layers in 3D using tunable presets that range from *Max Faithful* to *Max Wow*.
 
 ### Changelog
 
 | Version | Changes |
 |---|---|
+| v0.9 | **Phase 2 (stems) built** (see `README.md`). **S4 done on the CPU:** HTDemucs v4 (`htdemucs`, `htdemucs_ft`, `htdemucs_6s`) is exported locally from Meta's official safetensors to ONNX (network core only; STFT/iSTFT, segmenting, shifts and bag weighting ported to Rust and checked against PyTorch) and run with `ort` 2.0-rc.15 / ONNX Runtime 1.31. CPU: Draft 15× real time, High (ft bag, 2 shifts) 2.1×; CUDA wired up but not benchmarked (GPU busy). Wiener consistency with the residual as a source, *Separation character* blend, per-stem splits (§8.4, HPSS pads), pinning, stem anchor/spill, Discrete center, lifts, de-esser, instruments-only Mirror, element accents (stem activity, cymbal crashes), per-layer overrides, stem presets, GUI stems lane / models dialog / per-layer panel. Immersion 0 still nulls (≈ −120 dB with stems). Open question 7 resolved: Python only as a one-time model converter (D4 accepted). New D16: stems stay sum-preserving. |
 | v0.8 | **Phase 1 scaffold built** (see `README.md`): the five-crate workspace of §15.1, a DSP-only engine (PAE ambience + 7 pan-index direct slices + low/air bands, sum-preserving: Immersion 0 nulls at ≈ −140 dB), the parametric placement engine with every §12 knob + Classic Matrix, renderer/remaster/master, live 5.1.2-RH over `hw:1,7` (chmap set + readback verified with digital silence), export, QC, testgen, CLI, and the §14.1 Advanced-mode GUI (egui 0.38). Simplifications for now: one audio thread reading the in-memory render (no `rtrb` streamer), whole-song re-render on knob edits (~0.8 s / 4 min), spherical-head binaural instead of SOFA, no D-Bus reservation. |
 | v0.7 | **Real Atmos chosen; AWS MediaConvert is now a committed dependency** (§13.3, path B), not a deferred one. Built the first real Atmos file end-to-end — 16-channel pink-noise source → S3 → MediaConvert `EAC3_ATMOS` → `out/atmos-check.mp4` (`profile=Dolby Digital Plus + Dolby Atmos`). Created a private S3 bucket + scoped IAM role in the user's account. Free home-grown TrueHD writer (S6) parked. |
 | v0.6 | **S6 revived as a free test.** truehdd (2026-12-12) documents that TrueHD Atmos *Evolution frames* carry a truncated **HMAC-SHA-256 with a secret key over the whole access unit, audio included**. A free home-made TrueHD Atmos stream therefore only works if **the V6A ignores the HMAC on an unsigned stream** — the public/default protection an open encoder emits (we will not obtain, forge or reuse Dolby's key). That is settled by building our own minimal probe stream (T3), not by altering a genuine signed one. TrueHD passthrough (MAT, HBR 8 × 192 kHz) is verified on the Linux side; `tools/dd-check.sh thd51` is ready. `ddp51` confirmed working on hardware (DD+ shown, all channels). |
@@ -329,6 +330,11 @@ So **Immersion** is a controlled move away from identity. It *is* the trade-off 
 - **Inference details:** chunked overlap-add plus "shifts". The 5090 makes **ensembles** cheap.
 - **Wiener consistency refinement** (`norbert`-style masks on the mixture STFT, so the stems sum to the mix exactly). Exposed as the *Separation character* knob.
 - **Model registry:** `models/manifest.toml` (id, URL, sha256, stems, rate, license). The user explicitly downloads models. **Weights are never bundled.**
+- **As built (v0.9):**
+  - *Source and export:* the Demucs author's safetensors on the Hugging Face hub (`adefossez/HTDemucs`, `-ft`, `-6s`; no pickles), sha256-pinned in the manifest. `tools/export-demucs-onnx.py` (one-time, in a private venv) exports the **network core** with inputs `mix [B,2,343980]` + `mag [B,4,2048,336]` (CaC spectrogram) and outputs the frequency-branch spectrum and time-branch wave, batch dynamic. It asserts `model(mix) = iSTFT(spec) + wave` exactly, checks ONNX Runtime against PyTorch per stem, and writes reference vectors. `model.json` records each ONNX file's sha256 (verified before loading).
+  - *Runtime (Rust):* `_spec`/`_ispec`, `apply_model` (segments, centred padding with real context, triangular overlap-add, random shifts) and bag weighting are ports of Demucs 4.1; tests match PyTorch (STFT > 100 dB SNR; forward and `apply_model` > 50 dB; real music 72–86 dB per stem). CPU runs a pool of sessions (6 × 8 threads ≈ 2.8× one 48-thread session); CUDA (ONNX Runtime's CUDA 13 build, libraries from NVIDIA's pip wheels in `~/.local/share/atmosify/cuda`) runs with TF32 off and a memory cap, and `auto` skips a GPU that's busy.
+  - *Quality:* Draft = `htdemucs`, 1 pass; High = `htdemucs_ft`, 2 shifts; Max = `htdemucs_ft`, 5 shifts, 50 % overlap.
+  - *Consistency:* masks over the stems **plus the raw residual** (mix − Σ stems) as an extra source, so the consistent stems don't absorb what the network left out. *Separation character* c blends `(1 − c)·raw + c·consistent`; the residual is always mix − Σ stems and stays at the front pair, so the decomposition is sum-preserving at any c.
 
 **b) Spatial decomposition (STFT, no NN).** For each bin, using smoothed Φ_LL, Φ_RR, Φ_LR:
 - Coherence φ separates **ambience** (A = Γ(φ)·X) from **direct** sound (D = X − A). Start with the Avendano–Jot mask; upgrade to least-squares PAE (Faller 2006; Merimaa–Goodwin–Jot 2007).
@@ -781,7 +787,7 @@ pub trait Renderer { fn render(&self, scene: &Scene, layout: &Layout, room: &Roo
 | Playback | `alsa` (alsa-rs: direct hw PCM + `set_chmap`), `rtrb`, `zbus` (D-Bus device reservation). *Not* `cpal` or `pipewire`: neither can set the TFL/TFR map here |
 | Decode / mux | `ffmpeg`/`ffprobe` subprocess |
 | DSP | `realfft`/`rustfft`, `rubato`, `ebur128` |
-| ML | `ort` + CUDA EP (Blackwell needs CUDA ≥ 12.8 builds), `ndarray` |
+| ML | `ort` 2.0-rc.15 (ONNX Runtime 1.31, CUDA 13 build) + CUDA EP (Blackwell needs CUDA ≥ 12.8 builds); `sha2` for model integrity |
 | Files | `hound` + a custom BW64/RF64 writer (`quick-xml` for ADM later) |
 | HRTF | `sofar` (*check maturity*) |
 | Infra | `serde`, `toml`, `serde_json`, `rayon`, `crossbeam-channel`, `tracing`, `anyhow`/`thiserror`, `blake3`, `clap`, `directories` |
@@ -894,7 +900,7 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 | **S1** | 8-ch LPCM → V6A heights | ✅ **done 2026-12-13**. 0x2F is rejected (→ 2.0); 7.1 in Straight → rear heights. Live layout = `5.1.2-RH` |
 | **S7** | **DD+ Atmos via AWS MediaConvert** → IEC 61937 passthrough → V6A renders front heights | ✅ **confirmed on hardware 2026-12-13**. V6A displayed **DD+/Atmos**; Top Front objects played from the front-height 500SA IIs; Top Rear objects correctly **folded onto the front heights** (object render adapts to the 5.1.2 layout — same file lights all 4 heights on an A6A unchanged). Full stereo→Atmos→heights chain works. **Committed dependency** (§13.3) |
 | **S6** | **TrueHD+Atmos, free route**: does the V6A enforce the Evolution-frame HMAC? | **active (v0.6)**. T0 ✅ Linux side; T0–T2 below; needs a TrueHD Atmos track you own |
-| S4 | HTDemucs/RoFormer via `ort` + CUDA on the 5090: speed and quality | high |
+| S4 | HTDemucs/RoFormer via `ort` + CUDA on the 5090: speed and quality | ✅ **HTDemucs done on the CPU (v0.9)**: matches PyTorch; Draft 15×, High 2.1× real time on 48 threads. CUDA path built, benchmark pending (GPU held by another app). RoFormer not started |
 | S3 | AWS MediaConvert DD+JOC → AVR renders Atmos | deferred. Run late in Phase 3, so it's ready when the A6A arrives (a few months out) |
 | S2 | What does the S90H's USB player send over eARC? | deferred (the PC is the source) |
 | S5 | IAMF on the S90H | deferred |
@@ -932,11 +938,11 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 - **Advanced-mode GUI** (every knob, presets, A/B, speaker solo); CLI.
 - *Exit:* 10 reference tracks auditioned in the room; null test in CI; Balanced already beats B1 on some of them.
 
-**Phase 2: Stems**
-- Separation backends, model registry, cache, Wiener consistency.
-- Pinning and anchoring, stem lifts.
-- Presets: Stage, In the Band, Vocal Spotlight, Dome, Mirror + element accents.
-- Per-layer panel, room view, snapshots + journal.
+**Phase 2: Stems** — ✅ **built (v0.9)**; listening in the room and the GPU benchmark pending
+- Separation backends, model registry, cache, Wiener consistency. ✅ (HTDemucs v4 via ONNX Runtime; §8.3a)
+- Pinning and anchoring, stem lifts. ✅ (+ de-esser on vocal sends, instruments-only Mirror)
+- Presets: Stage, In the Band, Vocal Spotlight, Dome, Mirror + element accents. ✅ (element accents: stem activity and cymbal crashes, `presets/accents.toml`)
+- Per-layer panel, room view, snapshots + journal. ✅ (gain, mute/solo, size, decorrelation, delay, HPF/LPF, anchor, position/width; 4-band EQ, compressor and reverb send not yet)
 
 **Phase 3: Structure-aware**
 - Beats/bars/sections, events, timeline editor.
@@ -1013,7 +1019,7 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 4. **Library:** one-song-at-a-time crafting, or batch conversion too?
 5. **Sample rate policy:** always 48 kHz, or keep 44.1 kHz for channel-only outputs?
 6. **Headphones** for development? That decides how early binaural matters.
-7. **Python** as an *optional* offline helper (e.g. SongFormer/All-In-One → JSON import), or strictly Rust/ONNX?
+7. ~~**Python** as an *optional* offline helper~~ ✅ **Resolved v0.9:** yes, as a one-time converter only (`tools/export-demucs-onnx.py` makes the ONNX models); never at runtime. SongFormer/All-In-One JSON import can follow the same rule in Phase 3.
 8. **Couch mode:** do you want to drive Atmosify from the TV, or is the desk fine?
 
 ### Decisions
@@ -1023,7 +1029,7 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 | D1 | The internal master is an object scene with Atmos-compatible semantics (ADM-mappable) | proposed |
 | D2 | Offline processing, float32 at 48 kHz (96 kHz option) | proposed |
 | D3 | ffmpeg subprocess for probe/decode/mux; native Rust for DSP, rendering and writing | proposed |
-| D4 | NN via `ort` + CUDA; models downloaded by the user, never bundled | proposed |
+| D4 | NN via `ort` + CUDA; models downloaded by the user, never bundled. As built: official weights → ONNX locally, sha256-pinned; CPU session pool, CUDA when the GPU is free | **accepted** (v0.9) |
 | D5 | GUI in egui/eframe; the CLI shares the engine | proposed |
 | D6 | Sum-preserving decomposition; Immersion = departure from identity | proposed |
 | D7 | Atmos bitstreams only via external encoders; deferred | **accepted** (v0.2) |
@@ -1035,6 +1041,7 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 | D13 | Room profiles drive rendering. Living-room live layout = **`5.1.2-RH`** (rear heights ±140°, +35°, carried as 7.1 PCM); `5.1.2-FH` (±35°, +35°) is the Atmos-bitstream layout | **accepted** (v0.4) |
 | D15 | Pursue S6 (TrueHD+Atmos writer) as a staged research track, parallel to Phase 1, personal use only | proposed |
 | D14 | Linux channel naming: HDMI front heights are `TFL/TFR` end to end (files, engine, ALSA); never ALSA `FLH/FRH` | **accepted** (v0.3) |
+| D16 | Stems stay sum-preserving: Wiener masks include the raw residual as a source; the residual (mix − Σ stems) is always placed at the front pair | **accepted** (v0.9) |
 
 ---
 

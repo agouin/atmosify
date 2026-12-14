@@ -1,11 +1,12 @@
 //! Panels of the Advanced-mode window (DESIGN §14.1).
 
-use atmosify_core::{Group, Kind, ParamDef, ParamSchema, Unit, Value};
+use atmosify_core::{CURRENT_PHASE, Group, Kind, LayerOverride, ParamDef, ParamSchema, Role, Unit, Value, Vec3};
 use atmosify_engine::ingest::fmt_time;
 use atmosify_engine::qa::Severity;
+use atmosify_engine::separate::{self, Device};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Ui};
 
-use crate::app::{App, Output};
+use crate::app::{App, Output, SepStatus};
 use crate::theme;
 
 // ── Top bar ─────────────────────────────────────────────────────────────────────
@@ -118,7 +119,10 @@ fn knob(ui: &mut Ui, app: &mut App, d: &ParamDef) {
     let cur = app.params.get(d.id).cloned().unwrap_or_else(|| d.default.clone());
     let preset = app.preset_values.get(d.id).cloned().unwrap_or_else(|| d.default.clone());
     let modified = !crate::app::same(&cur, &preset);
-    let inert = d.phase > 1;
+    // Phase-3 knobs are inert; phase-2 knobs are inert until the song has stems.
+    let future = d.phase > CURRENT_PHASE;
+    let needs_stems = d.phase == 2 && !app.stems_live() && d.id != "use_stems" && d.id != "separation_quality";
+    let inert = future || needs_stems;
     let mut new: Option<Value> = None;
     ui.horizontal(|ui| {
         let dot = if modified { RichText::new("●").color(theme::MODIFIED) } else { RichText::new("●").color(Color32::TRANSPARENT) };
@@ -134,8 +138,10 @@ fn knob(ui: &mut Ui, app: &mut App, d: &ParamDef) {
             })
             .inner;
         let mut tip = d.help.to_string();
-        if inert {
-            tip = format!("{tip}\n\nStored with presets and projects; audible from Phase {} ({}).", d.phase, if d.phase == 2 { "neural stems" } else { "structure analysis" });
+        if future {
+            tip = format!("{tip}\n\nStored with presets and projects; audible from Phase {} (structure analysis).", d.phase);
+        } else if needs_stems {
+            tip = format!("{tip}\n\nAudible once the song has neural stems (see Stems & separation).");
         }
         tip.push_str(&format!("\n\nPreset value: {} · double-click to reset", d.format(&preset)));
         if lr.on_hover_text(tip.trim()).double_clicked() {
@@ -180,8 +186,10 @@ fn knob(ui: &mut Ui, app: &mut App, d: &ParamDef) {
                 ui.label("?");
             }
         }
-        if inert {
+        if future {
             ui.label(RichText::new(format!("P{}", d.phase)).small().color(theme::MUTED));
+        } else if needs_stems {
+            ui.label(RichText::new("stems").small().color(theme::MUTED));
         }
     });
     if let Some(v) = new {
@@ -189,38 +197,272 @@ fn knob(ui: &mut Ui, app: &mut App, d: &ParamDef) {
     }
 }
 
+/// Screenshot hook: `ATMOSIFY_SHOT_OPEN=per-layer` opens only the knob groups whose label contains it.
+fn shot_open() -> Option<String> {
+    static OPEN: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("ATMOSIFY_SHOT_OPEN").ok().map(|s| s.to_lowercase()));
+    OPEN.clone()
+}
+
 pub fn knobs(ui: &mut Ui, app: &mut App) {
     let schema = ParamSchema::get();
+    let open_only = shot_open();
     for g in Group::ALL {
         let defs: Vec<&ParamDef> = schema.in_group(g).collect();
         let n_mod = defs.iter().filter(|d| app.is_modified(d.id)).count();
         let title = if n_mod > 0 { format!("{}  ● {n_mod}", g.label()) } else { g.label().to_string() };
         egui::CollapsingHeader::new(RichText::new(title).strong())
             .id_salt(g.label())
-            .default_open(g == Group::Spatial)
+            .default_open(g == Group::Spatial || g == Group::Stems)
+            .open(open_only.as_ref().map(|o| g.label().to_lowercase().contains(o.as_str())))
             .show(ui, |ui| {
+                if g == Group::Stems {
+                    stems_status(ui, app);
+                }
                 for d in defs {
                     knob(ui, app, d);
                 }
+                if g == Group::Mirror {
+                    accent_list(ui, app);
+                }
             });
     }
-    egui::CollapsingHeader::new(RichText::new("Per-layer").strong()).id_salt("per-layer").show(ui, |ui| {
-        ui.label(RichText::new("Per-layer gain, EQ, position, size and anchor overrides arrive with stems (Phase 2), when layers become instruments.").small().color(theme::MUTED));
-        if let Some(r) = &app.render {
-            egui::ScrollArea::vertical().max_height(220.0).id_salt("objects").show(ui, |ui| {
-                egui::Grid::new("objs").striped(true).num_columns(4).show(ui, |ui| {
-                    for o in &r.scene.objects {
-                        ui.label(RichText::new("●").color(theme::role_color(o.role)));
-                        ui.label(RichText::new(&o.name).small());
-                        let p = o.first_pos();
-                        ui.label(RichText::new(format!("{:+.2} {:+.2} {:.2}", p.x, p.y, p.z)).small().monospace());
-                        ui.label(RichText::new(format!("{:+.1} dB", o.first_gain_db().max(-99.0))).small().monospace());
-                        ui.end_row();
+    let n_layers = app.edits.overrides.0.len();
+    let title = if n_layers > 0 { format!("Per-layer  ● {n_layers}") } else { "Per-layer".to_string() };
+    egui::CollapsingHeader::new(RichText::new(title).strong())
+        .id_salt("per-layer")
+        .open(open_only.as_deref().map(|o| "per-layer".contains(o)))
+        .show(ui, |ui| per_layer(ui, app));
+}
+
+/// Separation status, progress and the models entry point.
+fn stems_status(ui: &mut Ui, app: &mut App) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        match app.sep.clone() {
+            SepStatus::Off if !app.params.b("use_stems") => {
+                ui.label(RichText::new("Use stems is off: DSP-only layers.").small().color(theme::MUTED));
+            }
+            SepStatus::Off => {
+                ui.label(RichText::new("Open a song to separate it into stems.").small().color(theme::MUTED));
+            }
+            SepStatus::NoModel => {
+                ui.label(RichText::new("No separation model installed: playing DSP-only layers.").color(theme::WARN));
+                ui.label(RichText::new("Install HTDemucs once (converted locally from the official weights).").small().color(theme::MUTED));
+            }
+            SepStatus::Running(plan, p) => {
+                let (stage, f) = p.get();
+                ui.label(RichText::new(format!("Separating · {}", plan.describe())).small());
+                ui.horizontal(|ui| {
+                    ui.add(egui::ProgressBar::new(f).text(stage).desired_width(ui.available_width() - 70.0));
+                    if ui.button("Cancel").clicked() {
+                        p.cancel();
                     }
                 });
-            });
+                ui.label(RichText::new("The DSP-only render plays meanwhile; stems are cached per song and quality.").small().color(theme::MUTED));
+            }
+            SepStatus::Ready(d) => {
+                let live = app.stems_live();
+                ui.label(RichText::new(format!("● Stems: {}", d.names.join(" · "))).color(if live { theme::ACCENT } else { theme::MUTED }));
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} · unexplained residual {:.1} dB · {} crash{}",
+                        d.plan.describe(),
+                        if d.seconds > 0.0 { format!("{} · {:.0} s", d.device, d.seconds) } else { "from the stem cache".into() },
+                        d.residual_db,
+                        d.crashes.len(),
+                        if d.crashes.len() == 1 { "" } else { "es" }
+                    ))
+                    .small()
+                    .color(theme::MUTED),
+                );
+            }
+            SepStatus::Failed(e) => {
+                ui.label(RichText::new(format!("Separation failed: {e}")).color(theme::ERROR));
+                if ui.button("Retry").clicked() {
+                    app.retry_stems();
+                }
+            }
+        }
+        if ui.small_button("Models…").on_hover_text("Separation models: installed or not, how to install, device").clicked() {
+            app.dialogs.models = true;
         }
     });
+}
+
+/// The accent rules (§9.5): element accents now, section accents in Phase 3.
+fn accent_list(ui: &mut Ui, app: &mut App) {
+    ui.add_space(4.0);
+    ui.label(RichText::new("Accent rules").small().strong());
+    let on = app.params.b("accents");
+    let live = app.stems_live();
+    for i in 0..app.edits.accents.len() {
+        let a = app.edits.accents[i].clone();
+        let future = a.when.needs_sections();
+        ui.horizontal(|ui| {
+            let mut en = a.enabled;
+            let mut amt = a.amount;
+            let r = ui.add_enabled(!future, egui::Checkbox::new(&mut en, ""));
+            let label = RichText::new(if a.name.is_empty() { &a.id } else { &a.name }).small();
+            let label = if future || !on || !live { label.color(theme::MUTED) } else { label };
+            ui.add_sized([128.0, 16.0], egui::Label::new(label).truncate()).on_hover_text(format!(
+                "when {} → {} to {} ({}, fade {:.2} s, release {:.2} s){}",
+                a.when.describe(),
+                a.layer,
+                a.to,
+                if a.mode.is_empty() { "default mode" } else { &a.mode },
+                a.fade_s,
+                a.release_s,
+                if future { "\n\nNeeds the structure analysis (Phase 3)." } else if !live { "\n\nNeeds stems." } else { "" }
+            ));
+            let s = ui.add_enabled(!future, egui::Slider::new(&mut amt, 0.0..=1.0).show_value(false));
+            ui.label(RichText::new(format!("{:.0}%", amt * 100.0)).small().monospace());
+            if future {
+                ui.label(RichText::new("P3").small().color(theme::MUTED));
+            }
+            if r.changed() || s.changed() {
+                app.set_accent(i, en, amt);
+            }
+        });
+    }
+    if !on {
+        ui.label(RichText::new("Accents knob is off.").small().color(theme::MUTED));
+    }
+}
+
+/// The per-layer panel (§12): one row per layer group of the current scene; the selected
+/// group's overrides below.
+fn per_layer(ui: &mut Ui, app: &mut App) {
+    let Some(r) = app.render.clone() else {
+        ui.label(RichText::new("Render something first: groups come from the scene.").small().color(theme::MUTED));
+        return;
+    };
+    let stems = r.stems;
+    let mut groups: Vec<String> = vec![];
+    for o in &r.scene.objects {
+        if !o.group.is_empty() && !groups.contains(&o.group) {
+            groups.push(o.group.clone());
+        }
+    }
+    // Groups overridden but absent from this scene (e.g. solo elsewhere) stay reachable.
+    for g in app.edits.overrides.0.keys() {
+        if !groups.contains(g) {
+            groups.push(g.clone());
+        }
+    }
+    ui.label(
+        RichText::new(if stems { "Stem groups. Position/width/anchor place a stem yourself (Manual)." } else { "DSP-only groups (stems unlock position, width and anchor)." })
+            .small()
+            .color(theme::MUTED),
+    );
+    egui::Grid::new("layer-groups").num_columns(5).spacing([6.0, 3.0]).show(ui, |ui| {
+        for g in &groups {
+            let o = app.layer(g);
+            let sel = app.layer_sel.as_deref() == Some(g.as_str());
+            ui.label(RichText::new("●").color(theme::group_color(g)));
+            if ui.selectable_label(sel, RichText::new(g).strong()).clicked() {
+                app.layer_sel = if sel { None } else { Some(g.clone()) };
+            }
+            let mut m = o.clone();
+            if ui.add(egui::Button::new(RichText::new("M").small()).selected(o.mute).small()).on_hover_text("mute").clicked() {
+                m.mute = !m.mute;
+            }
+            if ui.add(egui::Button::new(RichText::new("S").small()).selected(o.solo).small()).on_hover_text("solo").clicked() {
+                m.solo = !m.solo;
+            }
+            let dot = if o.is_default() { RichText::new(" ") } else { RichText::new("●").color(theme::MODIFIED) };
+            ui.label(dot);
+            if m != o {
+                app.set_layer(g, m);
+            }
+            ui.end_row();
+        }
+    });
+    let Some(g) = app.layer_sel.clone() else { return };
+    ui.separator();
+    let cur = app.layer(&g);
+    let mut o = cur.clone();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(g.as_str()).strong().color(theme::group_color(&g)));
+        if ui.add_enabled(!cur.is_default(), egui::Button::new("Reset").small()).clicked() {
+            o = LayerOverride::default();
+        }
+    });
+    let row = |ui: &mut Ui, label: &str, w: &mut dyn FnMut(&mut Ui)| {
+        ui.horizontal(|ui| {
+            ui.add_sized([96.0, 16.0], egui::Label::new(RichText::new(label).small()));
+            w(ui);
+        });
+    };
+    row(ui, "Gain", &mut |ui| {
+        ui.add(egui::Slider::new(&mut o.gain_db, -24.0..=12.0).step_by(0.5).suffix(" dB"));
+    });
+    row(ui, "Size", &mut |ui| {
+        ui.add(egui::Slider::new(&mut o.size, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+    });
+    row(ui, "Decorrelation", &mut |ui| {
+        ui.add(egui::Slider::new(&mut o.decorrelate, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+    });
+    row(ui, "Delay", &mut |ui| {
+        ui.add(egui::Slider::new(&mut o.delay_ms, 0.0..=40.0).step_by(0.5).suffix(" ms"));
+    });
+    row(ui, "High-pass", &mut |ui| {
+        let mut on = o.hpf_hz.is_some();
+        let mut f = o.hpf_hz.unwrap_or(80.0);
+        ui.checkbox(&mut on, "");
+        ui.add_enabled(on, egui::Slider::new(&mut f, 20.0..=2000.0).logarithmic(true).suffix(" Hz"));
+        o.hpf_hz = on.then_some(f);
+    });
+    row(ui, "Low-pass", &mut |ui| {
+        let mut on = o.lpf_hz.is_some();
+        let mut f = o.lpf_hz.unwrap_or(12_000.0);
+        ui.checkbox(&mut on, "");
+        ui.add_enabled(on, egui::Slider::new(&mut f, 1000.0..=20_000.0).logarithmic(true).suffix(" Hz"));
+        o.lpf_hz = on.then_some(f);
+    });
+    if stems && g != "residual" {
+        row(ui, "Anchor", &mut |ui| {
+            let mut on = o.anchor.is_some();
+            let mut a = o.anchor.unwrap_or(app.params.f("stem_anchor"));
+            ui.checkbox(&mut on, "").on_hover_text("Override Stem anchor for this stem");
+            ui.add_enabled(on, egui::Slider::new(&mut a, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+            o.anchor = on.then_some(a);
+        });
+        row(ui, "Position", &mut |ui| {
+            let mut on = o.pos.is_some();
+            ui.checkbox(&mut on, "").on_hover_text("Place this stem's direct sound yourself (drag it in the room view too)");
+            let mut pos = o.pos.unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+            ui.add_enabled_ui(on, |ui| {
+                ui.add(egui::DragValue::new(&mut pos.x).range(-1.0..=1.0).speed(0.01).prefix("x "));
+                ui.add(egui::DragValue::new(&mut pos.y).range(-1.0..=1.0).speed(0.01).prefix("y "));
+                ui.add(egui::DragValue::new(&mut pos.z).range(0.0..=1.0).speed(0.01).prefix("z "));
+            });
+            o.pos = on.then_some(pos);
+        });
+        if o.pos.is_some() {
+            row(ui, "Width", &mut |ui| {
+                ui.add(egui::Slider::new(&mut o.width, 0.0..=2.0));
+            });
+        }
+    }
+    if o != cur {
+        app.set_layer(&g, o);
+    }
+    // The group's objects, for reference.
+    egui::CollapsingHeader::new(RichText::new("objects").small()).id_salt(("objs", g.clone())).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(200.0).id_salt("objects").show(ui, |ui| {
+            egui::Grid::new("objs").striped(true).num_columns(4).show(ui, |ui| {
+                for o in r.scene.objects.iter().filter(|o| o.group == g) {
+                    ui.label(RichText::new("●").color(theme::role_color(o.role)));
+                    ui.label(RichText::new(&o.name).small());
+                    let p = o.first_pos();
+                    ui.label(RichText::new(format!("{:+.2} {:+.2} {:.2}", p.x, p.y, p.z)).small().monospace());
+                    ui.label(RichText::new(format!("{:+.1} dB", o.first_gain_db().max(-99.0))).small().monospace());
+                    ui.end_row();
+                }
+            });
+        });
+    });
+    let _ = Role::Direct;
 }
 
 // ── Export ──────────────────────────────────────────────────────────────────────
@@ -501,6 +743,41 @@ pub fn dialogs(ctx: &egui::Context, app: &mut App) {
             );
         });
         app.dialogs.settings = open;
+    }
+    if app.dialogs.models {
+        let mut open = true;
+        egui::Window::new("Separation models").collapsible(false).default_width(640.0).open(&mut open).show(ctx, |ui| {
+            ui.label(RichText::new("HTDemucs v4 (Meta, MIT), converted once on this machine from the official safetensors to ONNX; never bundled (DESIGN §8.3a).").small().color(theme::MUTED));
+            ui.label(RichText::new(format!("Folder: {}", separate::models_dir().map(|d| d.display().to_string()).unwrap_or_default())).small().color(theme::MUTED));
+            ui.separator();
+            for (e, inst) in separate::catalog() {
+                ui.horizontal(|ui| {
+                    let (txt, col) = if inst.is_some() { ("● installed", theme::ACCENT) } else { ("○ not installed", theme::MUTED) };
+                    ui.label(RichText::new(txt).color(col));
+                    ui.label(RichText::new(&e.name).strong());
+                });
+                ui.label(RichText::new(format!("{} · stems {} · {}{}", e.id, e.stems.join(", "), e.license, if e.quality.is_empty() { String::new() } else { format!(" · used for {}", e.quality.join("/")) })).small().color(theme::MUTED));
+                if inst.is_none() {
+                    let mut cmd = separate::install_hint(&e.id);
+                    ui.add(egui::TextEdit::multiline(&mut cmd).desired_rows(2).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                    ui.label(RichText::new("Run in the Atmosify source folder; then reopen the song.").small().color(theme::MUTED));
+                }
+                ui.add_space(4.0);
+            }
+            ui.separator();
+            for q in ["Draft", "High", "Max"] {
+                ui.label(RichText::new(format!("{q}: {}", separate::plan_for(q).map(|p| p.describe()).unwrap_or_else(|| "no model installed".into()))).small());
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Device");
+                for (d, l) in [(Device::Auto, "auto (CUDA if available)"), (Device::Cpu, "CPU"), (Device::Cuda, "CUDA")] {
+                    ui.selectable_value(&mut app.settings.sep_device, d, l);
+                }
+            });
+            ui.label(RichText::new("CUDA needs the CUDA 13 runtime, cuBLAS, cuFFT, cuRAND and cuDNN 9 (searched in ~/.local/share/atmosify/cuda/**/lib and /usr/local/cuda). The CPU path uses a pool of sessions over all cores.").small().color(theme::MUTED));
+        });
+        app.dialogs.models = open;
     }
     if app.dialogs.about_qa {
         let mut open = true;

@@ -3,9 +3,11 @@
 //!
 //! No audio processing lives here; see `atmosify-dsp` and `atmosify-engine`.
 
+pub mod accents;
 pub mod analysis;
 pub mod geom;
 pub mod layout;
+pub mod overrides;
 pub mod params;
 pub mod presets;
 pub mod project;
@@ -14,7 +16,9 @@ pub mod scene;
 
 pub use geom::Vec3;
 pub use layout::{Layout, Speaker};
-pub use params::{Group, Kind, ParamDef, ParamSchema, ParamValues, Unit, Value};
+pub use accents::Accent;
+pub use overrides::{LayerOverride, Overrides};
+pub use params::{CURRENT_PHASE, Group, Kind, ParamDef, ParamSchema, ParamValues, Unit, Value};
 pub use presets::{CharacterAnchors, EngineKind, Preset, PresetLibrary};
 pub use room::RoomProfile;
 pub use scene::{AudioObject, LayerRef, ObjectBlock, ObjectFx, Role, Scene};

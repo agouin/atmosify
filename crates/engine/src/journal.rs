@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use atmosify_core::{ParamValues, Value};
+use atmosify_core::{Overrides, ParamValues, Value};
 use serde::Serialize;
 
 use crate::ingest::data_dir;
@@ -54,6 +54,10 @@ pub struct Snapshot<'a> {
     pub slider: f32,
     pub note: &'a str,
     pub params: &'a ParamValues,
+    /// Per-layer overrides in effect.
+    pub layers: &'a Overrides,
+    /// Rendered from neural stems.
+    pub stems: bool,
 }
 
 /// Save a 📌 snapshot; returns its path.

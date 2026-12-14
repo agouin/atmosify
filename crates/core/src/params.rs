@@ -2,8 +2,9 @@
 //!
 //! Defaults are the **Balanced** anchor. Presets are sparse value sets over these defaults.
 //! Each knob records the roadmap phase in which it becomes audible (`phase`): phase-1 knobs
-//! drive the DSP-only engine today; phase 2 (stems) and 3 (sections) knobs are stored with
-//! projects and presets but are inert until those engines land. The GUI shows that.
+//! drive the DSP-only engine; phase-2 knobs need neural stems (audible once a separation model
+//! is installed and the song's stems exist); phase-3 (sections) knobs are stored with projects
+//! and presets but inert until the structure analysis lands. The GUI shows that.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -38,6 +39,9 @@ impl Value {
         }
     }
 }
+
+/// The roadmap phase built so far: knobs with `phase` ≤ this can be audible.
+pub const CURRENT_PHASE: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Group {
@@ -243,7 +247,7 @@ static SCHEMA: LazyLock<ParamSchema> = LazyLock::new(|| ParamSchema {
         p("front_width", Spatial, "Front width", num(60.0, 120.0, 1.0, Deg), n(75.0), L, true, 1,
           "Spread of the front stage across L–C–R; above 60° it reaches past the fronts."),
         p("center", Spatial, "Center", Kind::Choice(CENTER_MODES), c("Subtle"), STEP, true, 1,
-          "Phantom: nothing to C. Subtle: some center-panned content to C. Focused: all of it. Discrete: vocal stem to C (Phase 2; acts as Focused)."),
+          "Phantom: nothing to C. Subtle: some center-panned content to C. Focused: all of it. Discrete: the whole vocal stem to C (with stems; otherwise acts as Focused)."),
         p("direct_elevation", Spatial, "Direct elevation", num(0.0, 0.5, 0.01, Ratio), n(0.05), L, true, 1,
           "Lifts the front stage toward front heights. On 5.1.2-RH it stays at ear level (heights are behind)."),
         p("surround_level", Spatial, "Surround level", level(-40.0, 6.0), n(-3.0), L, false, 1,
@@ -261,27 +265,34 @@ static SCHEMA: LazyLock<ParamSchema> = LazyLock::new(|| ParamSchema {
         p("precedence_ms", Spatial, "Precedence delay", num(0.0, 30.0, 0.5, Ms), n(12.0), L, true, 1,
           "Delay on surround/height sends so the front image stays anchored."),
         // ── Stems & separation (Phase 2) ──────────────────────────────────────────
-        p("use_stems", Stems, "Use stems", Kind::Bool, b(true), STEP, true, 2, "Use neural stems when available."),
+        p("use_stems", Stems, "Use stems", Kind::Bool, b(true), STEP, true, 2,
+          "Place neural stems (vocals, drums, bass, other) instead of the DSP-only layers, once the song is separated."),
         p("stem_anchor", Stems, "Stem anchor", num(0.0, 1.0, 0.01, Percent), n(0.4), L, true, 2,
-          "Share of each moved stem kept at its original position."),
-        p("pin_vocals", Stems, "Pin lead vocal", Kind::Bool, b(true), STEP, true, 2, "Pinned layers never move."),
-        p("pin_bass", Stems, "Pin bass", Kind::Bool, b(true), STEP, true, 2, ""),
-        p("pin_kick", Stems, "Pin kick", Kind::Bool, b(true), STEP, true, 2, ""),
-        p("pin_snare", Stems, "Pin snare", Kind::Bool, b(true), STEP, true, 2, ""),
-        p("lift_vocal_reverb", Stems, "Lift: vocal reverb → heights", num(0.0, 1.0, 0.01, Percent), n(0.4), L, true, 2, ""),
-        p("lift_cymbals", Stems, "Lift: cymbals → heights", num(0.0, 1.0, 0.01, Percent), n(0.3), L, true, 2, ""),
-        p("lift_pads", Stems, "Lift: pads → heights", num(0.0, 1.0, 0.01, Percent), n(0.3), L, true, 2, ""),
-        p("separation_quality", Stems, "Separation quality", Kind::Choice(SEPARATION_QUALITY), c("High"), STEP, true, 2, ""),
+          "Share (power) of each moved stem kept at its original position (anchor/spill, §8.5)."),
+        p("pin_vocals", Stems, "Pin lead vocal", Kind::Bool, b(true), STEP, true, 2,
+          "Pinned layers never move: no warp, width or elevation (Center still routes them)."),
+        p("pin_bass", Stems, "Pin bass", Kind::Bool, b(true), STEP, true, 2, "The bass stem stays on the front pair."),
+        p("pin_kick", Stems, "Pin kick", Kind::Bool, b(true), STEP, true, 2, "The drums' center slice (kick click) stays put."),
+        p("pin_snare", Stems, "Pin snare", Kind::Bool, b(true), STEP, true, 2, "The drums' center slice (snare) stays put."),
+        p("lift_vocal_reverb", Stems, "Lift: vocal reverb → heights", num(0.0, 1.0, 0.01, Percent), n(0.4), L, true, 2,
+          "Extra share of the vocal ambience that goes overhead instead of to the surrounds."),
+        p("lift_cymbals", Stems, "Lift: cymbals → heights", num(0.0, 1.0, 0.01, Percent), n(0.3), L, true, 2,
+          "Share of the drums' > 6 kHz band lifted to the heights covering the front stage."),
+        p("lift_pads", Stems, "Lift: pads → heights", num(0.0, 1.0, 0.01, Percent), n(0.3), L, true, 2,
+          "Share of the sustained, harmonic part of \"other\" (HPSS) lifted overhead."),
+        p("separation_quality", Stems, "Separation quality", Kind::Choice(SEPARATION_QUALITY), c("High"), STEP, true, 2,
+          "Draft: HTDemucs, one pass. High: the fine-tuned bag, 2 shifts. Max: the bag, 5 shifts, 50% overlap. Runs once per song and quality, then cached."),
         p("separation_character", Stems, "Separation character", num(0.0, 1.0, 0.01, Percent), n(0.5), L, true, 2,
-          "0% Clean ↔ 100% Consistent (Wiener consistency)."),
+          "0% Clean (the network's own stems) ↔ 100% Consistent (Wiener: stems re-derived from the mix). Re-decomposes the stems (a few seconds)."),
         // ── Mirror & accents ──────────────────────────────────────────────────────
         p("mirror_amount", Mirror, "Mirror amount", num(0.0, 1.0, 0.01, Percent), n(0.15), L, true, 1,
           "Front stage mirrored to the surrounds."),
         p("mirror_mode", Mirror, "Mirror mode", Kind::Choice(MIRROR_MODES), c("decorrelated"), STEP, true, 1,
           "identical combs off-center; haas adds 8–20 ms; decorrelated (default); ambience-only."),
-        p("accents", Mirror, "Accents", Kind::Bool, b(true), Interp::Step { lo: 0.3, hi: 0.75 }, true, 3,
-          "Section/event-triggered lifts (needs the structure analysis)."),
-        p("accent_mode", Mirror, "Default accent mode", Kind::Choice(ACCENT_MODES), c("copy"), STEP, true, 3, ""),
+        p("accents", Mirror, "Accents", Kind::Bool, b(true), Interp::Step { lo: 0.3, hi: 0.75 }, true, 2,
+          "Element accents (stems going quiet/active, cymbal crashes) with stems; section accents need the structure analysis (Phase 3)."),
+        p("accent_mode", Mirror, "Default accent mode", Kind::Choice(ACCENT_MODES), c("copy"), STEP, true, 2,
+          "copy: add the lifted copy on top; move: take it away from where it was."),
         // ── Sections & motion (Phase 3) ───────────────────────────────────────────
         p("director_depth", Sections, "Director depth", num(0.0, 1.0, 0.01, Percent), n(0.4), L, false, 3,
           "Scales per-section deltas (0 = static mix)."),
@@ -297,7 +308,8 @@ static SCHEMA: LazyLock<ParamSchema> = LazyLock::new(|| ParamSchema {
         p("bass_db", Tone, "Bass", num(-6.0, 6.0, 0.1, Db), n(0.0), L, true, 1, "Low shelf, 100 Hz."),
         p("presence_db", Tone, "Presence", num(-6.0, 6.0, 0.1, Db), n(0.0), L, true, 1, "Bell, 3 kHz."),
         p("air_db", Tone, "Air", num(-6.0, 6.0, 0.1, Db), n(0.0), L, true, 1, "High shelf, 10 kHz."),
-        p("deesser", Tone, "De-esser on extracted vocals", Kind::Bool, b(true), STEP, true, 2, ""),
+        p("deesser", Tone, "De-esser on extracted vocals", Kind::Bool, b(true), STEP, true, 2,
+          "Tames sibilance on vocal parts sent to the surrounds and heights (horn tweeters reveal it)."),
         p("punch", Tone, "Punch", num(0.0, 1.0, 0.01, Percent), n(0.0), L, true, 1, "Linked transient emphasis."),
         p("glue", Tone, "Glue", num(0.0, 1.0, 0.01, Percent), n(0.0), L, true, 1, "Gentle linked bus compression."),
         // ── Loudness & output ─────────────────────────────────────────────────────

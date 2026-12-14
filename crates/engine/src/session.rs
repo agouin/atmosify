@@ -8,16 +8,19 @@ use std::time::Instant;
 use anyhow::Result;
 use atmosify_core::analysis::{ANALYSIS_VERSION, Analysis};
 use atmosify_core::geom::db_to_lin;
-use atmosify_core::{EngineKind, Layout, PROJECT_RATE, ParamValues, RoomProfile, Scene};
+use atmosify_core::{Accent, EngineKind, Layout, Overrides, PROJECT_RATE, ParamValues, RoomProfile, Scene};
 use atmosify_dsp::binaural::{self, VirtualSpeaker};
 use atmosify_dsp::loudness;
+use parking_lot::{Mutex, RwLock};
 
 use crate::decompose::{self, LayerSet};
 use crate::ingest::{self, Probe, Stereo};
-use crate::placement::{self, SceneCtx};
+use crate::placement::{self, Cues, SceneCtx};
 use crate::progress::Progress;
 use crate::qa::{self, Overview, SourceQa};
 use crate::render;
+use crate::separate::{self, Device, SepPlan};
+use crate::stems::{self, StemData};
 
 pub struct Track {
     pub path: PathBuf,
@@ -26,8 +29,26 @@ pub struct Track {
     pub audio: Arc<Stereo>,
     pub qa: SourceQa,
     pub overview: Overview,
+    /// The DSP-only (Phase-1) layer set: always available.
     pub layers: Arc<LayerSet>,
     pub analysis: Analysis,
+    /// Neural stems, once separated (Phase 2).
+    stems: RwLock<Option<Arc<StemData>>>,
+    /// The stem layer set for the last separation character used (rebuilt when it changes).
+    stem_layers: Mutex<Option<(u32, Arc<LayerSet>)>>,
+}
+
+/// Per-layer overrides and accent rules: scene edits beyond the knobs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneEdits {
+    pub overrides: Overrides,
+    pub accents: Vec<Accent>,
+}
+
+impl Default for SceneEdits {
+    fn default() -> Self {
+        SceneEdits { overrides: Overrides::default(), accents: atmosify_core::accents::builtin() }
+    }
 }
 
 impl Track {
@@ -50,7 +71,98 @@ impl Track {
             true_peak_dbtp: Some(qa.true_peak_db),
             ..Default::default()
         };
-        Ok(Track { path: path.to_path_buf(), hash, probe, audio: Arc::new(audio), qa, overview, layers: Arc::new(layers), analysis })
+        Ok(Track {
+            path: path.to_path_buf(),
+            hash,
+            probe,
+            audio: Arc::new(audio),
+            qa,
+            overview,
+            layers: Arc::new(layers),
+            analysis,
+            stems: RwLock::new(None),
+            stem_layers: Mutex::new(None),
+        })
+    }
+
+    /// A track from audio already in memory (tests, tools): no file, no source QA findings.
+    pub fn from_audio(name: &str, audio: Stereo, progress: &Progress) -> Result<Track> {
+        let probe = Probe { codec: "pcm_f32le".into(), sample_rate: audio.rate, channels: 2, duration_s: audio.duration_s(), title: Some(name.into()), ..Default::default() };
+        let layers = decompose::decompose(&audio, progress)?;
+        let overview = qa::overview(&audio, 4000);
+        let qa = SourceQa { lossless: true, integrated_lufs: render::loudness(&[audio.l.clone(), audio.r.clone()], &Layout::builtin("2.0").unwrap(), audio.rate), ..Default::default() };
+        let analysis = Analysis { version: ANALYSIS_VERSION, duration_s: audio.duration_s(), integrated_lufs: Some(qa.integrated_lufs), ..Default::default() };
+        Ok(Track {
+            path: PathBuf::from(name),
+            hash: "0".repeat(32),
+            probe,
+            audio: Arc::new(audio),
+            qa,
+            overview,
+            layers: Arc::new(layers),
+            analysis,
+            stems: RwLock::new(None),
+            stem_layers: Mutex::new(None),
+        })
+    }
+
+    pub fn stem_data(&self) -> Option<Arc<StemData>> {
+        self.stems.read().clone()
+    }
+
+    pub fn set_stems(&self, data: StemData) {
+        *self.stem_layers.lock() = None;
+        *self.stems.write() = Some(Arc::new(data));
+    }
+
+    /// Separate this track per `plan` (or load the cached stems) and keep them.
+    pub fn separate(&self, plan: &SepPlan, device: Device, progress: &Progress) -> Result<Arc<StemData>> {
+        if let Some(d) = self.stem_data()
+            && &d.plan == plan
+        {
+            return Ok(d);
+        }
+        let set = separate::separate_cached(&self.path, &self.hash, self.probe.duration_s, plan, device, progress)?;
+        progress.check()?;
+        let data = stems::prepare(&set, &self.audio, progress)?;
+        self.set_stems(data);
+        Ok(self.stem_data().unwrap())
+    }
+
+    /// Separate with the plan for the *Separation quality* knob, if a model is installed.
+    /// `Ok(None)` when no separation model is installed.
+    pub fn separate_for(&self, p: &ParamValues, device: Device, progress: &Progress) -> Result<Option<Arc<StemData>>> {
+        match separate::plan_for(&p.choice("separation_quality")) {
+            Some(plan) => self.separate(&plan, device, progress).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether these knobs render from stems (Use stems on and stems present).
+    pub fn uses_stems(&self, p: &ParamValues) -> bool {
+        p.b("use_stems") && self.stems.read().is_some()
+    }
+
+    /// The layer set for these knobs: the stem set (built for the current separation
+    /// character, then cached) or the DSP-only set.
+    pub fn layers_for(&self, p: &ParamValues, progress: Option<&Progress>) -> Result<Arc<LayerSet>> {
+        let Some(data) = self.stem_data().filter(|_| p.b("use_stems")) else { return Ok(self.layers.clone()) };
+        let key = (p.f("separation_character").clamp(0.0, 1.0) * 100.0).round() as u32;
+        if let Some((k, l)) = &*self.stem_layers.lock()
+            && *k == key
+        {
+            return Ok(l.clone());
+        }
+        let quiet = Progress::default();
+        let set = Arc::new(stems::layers(&data, &self.audio, key as f32 / 100.0, progress.unwrap_or(&quiet))?);
+        *self.stem_layers.lock() = Some((key, set.clone()));
+        Ok(set)
+    }
+
+    /// Stem activity and drum events, for element accents.
+    pub fn cues(&self) -> Option<Cues> {
+        let d = self.stem_data()?;
+        Some(Cues { activity: d.names.iter().cloned().zip(d.activity.iter().cloned()).collect(), events: d.crashes.clone() })
     }
 
     pub fn display_name(&self) -> String {
@@ -128,16 +240,29 @@ pub fn target_lufs(p: &ParamValues, source_lufs: f32) -> Option<f32> {
 }
 
 /// Build the scene and render it to speaker feeds before the remaster/master stages.
-pub fn render_raw(track: &Track, p: &ParamValues, engine: EngineKind, layout: &Layout, progress: Option<&Progress>) -> Result<(Scene, Vec<Vec<f32>>)> {
-    let ctx = SceneCtx { layout, rate: track.rate(), len: track.layers.len as u64 };
+pub fn render_raw(track: &Track, p: &ParamValues, engine: EngineKind, layout: &Layout, edits: &SceneEdits, progress: Option<&Progress>) -> Result<(Scene, Vec<Vec<f32>>)> {
+    let layers = track.layers_for(p, progress)?;
+    let cues = track.cues();
+    let ctx = SceneCtx {
+        layout,
+        rate: track.rate(),
+        len: layers.len as u64,
+        stems: layers.stems.as_ref(),
+        cues: cues.as_ref(),
+        overrides: &edits.overrides,
+        accents: &edits.accents,
+    };
     let scene = placement::build_scene(&ctx, p, engine);
-    let chans = render::render_scene(&scene, &track.layers, layout, progress)?;
+    if let Some(pr) = progress {
+        pr.stage(format!("Rendering {} ({} objects)", layout.name, scene.objects.len()));
+    }
+    let chans = render::render_scene(&scene, &layers, layout, progress)?;
     Ok((scene, chans))
 }
 
 /// Full render for a target: scene → speakers → room finishing → (binaural) → remaster →
 /// master, plus the loudness-matched original for A/B.
-pub fn render_for(track: &Track, p: &ParamValues, engine: EngineKind, target: &Target, room: &RoomProfile, progress: &Progress) -> Result<Rendered> {
+pub fn render_for(track: &Track, p: &ParamValues, engine: EngineKind, target: &Target, room: &RoomProfile, edits: &SceneEdits, progress: &Progress) -> Result<Rendered> {
     let t0 = Instant::now();
     let rate = track.rate();
     progress.stage(format!("Rendering {}", target.name()));
@@ -145,7 +270,7 @@ pub fn render_for(track: &Track, p: &ParamValues, engine: EngineKind, target: &T
         Target::Speakers(l) => room.resolve(l),
         Target::Binaural => Layout::builtin("7.1.4").unwrap(),
     };
-    let (scene, mut chans) = render_raw(track, p, engine, &scene_layout, Some(progress))?;
+    let (scene, mut chans) = render_raw(track, p, engine, &scene_layout, edits, Some(progress))?;
     let out_layout = match target {
         Target::Speakers(_) => {
             render::finish_speakers(&mut chans, &scene_layout, rate);
@@ -171,7 +296,7 @@ pub fn render_for(track: &Track, p: &ParamValues, engine: EngineKind, target: &T
     let m = render::master(&mut chans, &out_layout, rate, tgt, ceiling, p.b("preserve_dynamics"));
 
     // A: the original stereo on L/R, gain-matched to B (no limiter: turned down if needed).
-    let mut a = vec![vec![0f32; track.layers.len]; out_layout.channels()];
+    let mut a = vec![vec![0f32; track.audio.len()]; out_layout.channels()];
     let (il, ir) = (out_layout.index_of("L").unwrap_or(0), out_layout.index_of("R").unwrap_or(1));
     a[il].copy_from_slice(&track.audio.l);
     a[ir].copy_from_slice(&track.audio.r);
@@ -205,7 +330,7 @@ pub fn render_for(track: &Track, p: &ParamValues, engine: EngineKind, target: &T
 pub fn null_test(track: &Track, layout: &Layout, p: &ParamValues, engine: EngineKind) -> Result<f32> {
     let mut q = p.clone();
     q.set("immersion", atmosify_core::Value::Num(0.0));
-    let (_, chans) = render_raw(track, &q, engine, layout, None)?;
+    let (_, chans) = render_raw(track, &q, engine, layout, &SceneEdits::default(), None)?;
     let (il, ir) = (layout.index_of("L").unwrap_or(0), layout.index_of("R").unwrap_or(1));
     let mut worst = 0f32;
     for (c, buf) in chans.iter().enumerate() {
@@ -216,4 +341,88 @@ pub fn null_test(track: &Track, layout: &Layout, p: &ParamValues, engine: Engine
         }
     }
     Ok(20.0 * worst.max(1e-12).log10())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::separate::StemSet;
+    use atmosify_core::PresetLibrary;
+
+    /// A synthetic song and made-up "stems" (deliberately not summing to the mix).
+    fn track_with_stems() -> Track {
+        let rate = 48_000u32;
+        let n = rate as usize * 6;
+        let mut rng = atmosify_dsp::XorShift::new(11);
+        let mut l = vec![0f32; n];
+        let mut r = vec![0f32; n];
+        let mut vox = vec![0f32; n];
+        let mut drums = vec![0f32; n];
+        for i in 0..n {
+            let t = i as f32 / rate as f32;
+            let v = if t < 3.5 { 0.2 * (2.0 * std::f32::consts::PI * 330.0 * t).sin() } else { 0.0 };
+            let d = if i % 12_000 < 200 { 0.6 * (rng.uniform() - 0.5) } else { 0.0 };
+            let pad = 0.1 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+            vox[i] = v;
+            drums[i] = d;
+            l[i] = v + d + pad + 0.02 * (rng.uniform() - 0.5);
+            r[i] = v + 0.8 * d + 0.7 * pad + 0.02 * (rng.uniform() - 0.5);
+        }
+        let mix = Stereo { rate, l: l.clone(), r: r.clone() };
+        let track = Track::from_audio("synthetic", mix, &Progress::default()).unwrap();
+        let st = |a: Vec<f32>, b: Vec<f32>| Stereo { rate, l: a, r: b };
+        let other_l: Vec<f32> = (0..n).map(|i| l[i] - vox[i] - drums[i]).collect();
+        let other_r: Vec<f32> = (0..n).map(|i| r[i] - vox[i] - 0.8 * drums[i]).collect();
+        let set = StemSet {
+            model: "test".into(),
+            plan: SepPlan { model: "test".into(), shifts: 0, overlap: 0.25 },
+            rate,
+            names: vec!["drums".into(), "bass".into(), "other".into(), "vocals".into()],
+            stems: vec![
+                st(drums.iter().map(|v| v * 0.9).collect(), drums.iter().map(|v| v * 0.7).collect()),
+                st(vec![0.0; n], vec![0.0; n]),
+                st(other_l, other_r),
+                st(vox.clone(), vox),
+            ],
+            device: "test".into(),
+            seconds: 0.0,
+        };
+        let data = stems::prepare(&set, &track.audio, &Progress::default()).unwrap();
+        track.set_stems(data);
+        track
+    }
+
+    #[test]
+    fn stems_null_test_passes_for_every_preset() {
+        let track = track_with_stems();
+        let lib = PresetLibrary::builtin();
+        for id in ["5.1.2-rh", "7.1.4"] {
+            let layout = RoomProfile::living_room().resolve(&Layout::builtin(id).unwrap());
+            for preset in &lib.presets {
+                let p = preset.resolve();
+                assert!(track.uses_stems(&p) || preset.values.get("use_stems").is_some());
+                let db = null_test(&track, &layout, &p, preset.engine).unwrap();
+                assert!(db <= -90.0, "{} on {id}: {db:.1} dB", preset.name);
+            }
+        }
+    }
+
+    #[test]
+    fn stems_render_and_accents_fire() {
+        let track = track_with_stems();
+        let lib = PresetLibrary::builtin();
+        let layout = RoomProfile::living_room().resolve(&Layout::builtin("7.1.4").unwrap());
+        let p = lib.get("max-wow").unwrap().resolve();
+        let (scene, chans) = render_raw(&track, &p, EngineKind::Parametric, &layout, &SceneEdits::default(), None).unwrap();
+        assert!(scene.objects.iter().any(|o| o.group == "vocals"));
+        // Vocals sing for 3.5 s (≥ 2 s: "vocal entry" fires), then rest 2.5 s (< 4 s: no
+        // "instrumental bloom").
+        let entry: Vec<_> = scene.objects.iter().filter(|o| o.name.contains("Vocal entry")).collect();
+        assert!(!entry.is_empty());
+        assert!(entry.iter().all(|o| o.blocks.len() >= 3 && o.blocks[1].gain_db > -60.0 && o.blocks[0].gain_db < -120.0));
+        assert!(!scene.objects.iter().any(|o| o.name.contains("Instrumental bloom")));
+        assert!(chans.iter().all(|c| c.iter().all(|v| v.is_finite())));
+        let heights: f32 = layout.speakers.iter().zip(&chans).filter(|(s, _)| s.is_height()).map(|(_, c)| atmosify_dsp::rms(c)).sum();
+        assert!(heights > 1e-4, "heights silent");
+    }
 }

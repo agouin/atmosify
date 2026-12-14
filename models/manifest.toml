@@ -1,24 +1,54 @@
-# Separation / MIR model registry (DESIGN §8.3a, D4). Phase 2.
-# Weights are never bundled: the user downloads them explicitly into
-# ~/.local/share/atmosify/models/, verified against sha256 below.
-# Fill in url/sha256/license when the S4 spike (ort + CUDA on the 5090) picks the exports.
+# Separation model registry (DESIGN §8.3a, D4). Phase 2.
+#
+# Weights are never bundled. Each model is the Demucs author's official release on the Hugging
+# Face hub (safetensors: no pickles, loading runs no code), pinned by sha256 below, converted
+# once to ONNX on this machine by `tools/export-demucs-onnx.py` into
+# ~/.local/share/atmosify/models/<id>/ (see `atmosify models`).
+#
+# The ONNX files themselves are not pinned here: they depend on the exporter's torch version.
+# The export records their sha256 in <id>/model.json, which Atmosify checks before loading.
+#
+# `quality` maps the Separation quality knob to a model: Draft uses the first model whose list
+# contains "Draft", and so on, falling back to whatever is installed.
+
+[[model]]
+id = "htdemucs"
+name = "HTDemucs v4"
+kind = "separator"
+stems = ["drums", "bass", "other", "vocals"]
+rate = 44100
+hf_repo = "adefossez/HTDemucs"
+license = "MIT (Demucs, Meta Platforms)"
+quality = ["Draft"]
+weights = [
+  { sig = "955717e8", sha256 = "d9fa14133cfcc034a6758923bb3a8ca9f8dfd0b582134643bbf83f72c17576dd" },
+]
 
 [[model]]
 id = "htdemucs_ft"
+name = "HTDemucs v4, fine-tuned (bag of 4, one per stem)"
 kind = "separator"
-stems = ["vocals", "drums", "bass", "other"]
+stems = ["drums", "bass", "other", "vocals"]
 rate = 44100
-format = "onnx"
-url = ""
-sha256 = ""
-license = "MIT (Demucs); check the ONNX export's terms"
+hf_repo = "adefossez/HTDemucs-ft"
+license = "MIT (Demucs, Meta Platforms)"
+quality = ["High", "Max"]
+weights = [
+  { sig = "f7e0c4bc", sha256 = "2c85ab3c62dd6edd8e0b965e38b16fd1cdde357cc25de6b6bc9ce7c83f60925f" },
+  { sig = "d12395a8", sha256 = "5b01a97567ae9a3178a6236fb520251045c03eb8834bc8c24a4eec11d6c8fb56" },
+  { sig = "92cfc3b6", sha256 = "a241863551f30d01c42bd7b97da40839922ead3acb0f1fcab25682f55b4eeb59" },
+  { sig = "04573f0d", sha256 = "68854b0d7c2b3274723b5761f6fd9f5aec5f1bcd3f0de7c1669546fdb7871b7c" },
+]
 
 [[model]]
 id = "htdemucs_6s"
+name = "HTDemucs v4, 6 stems (adds guitar and piano; experimental)"
 kind = "separator"
-stems = ["vocals", "drums", "bass", "guitar", "piano", "other"]
+stems = ["drums", "bass", "other", "vocals", "guitar", "piano"]
 rate = 44100
-format = "onnx"
-url = ""
-sha256 = ""
-license = "MIT (Demucs); check the ONNX export's terms"
+hf_repo = "adefossez/HTDemucs-6s"
+license = "MIT (Demucs, Meta Platforms)"
+quality = []
+weights = [
+  { sig = "5c90dfd2", sha256 = "d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411" },
+]

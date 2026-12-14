@@ -14,7 +14,7 @@ use atmosify_core::{APP_NAME, EngineKind, Layout, ParamValues, RoomProfile, VERS
 use atmosify_dsp::XorShift;
 
 use crate::progress::Progress;
-use crate::session::{self, Target, Track};
+use crate::session::{self, SceneEdits, Target, Track};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileFormat {
@@ -139,6 +139,21 @@ pub struct ExportOptions {
     pub out_dir: PathBuf,
     pub room: RoomProfile,
     pub preset_name: String,
+    pub edits: SceneEdits,
+}
+
+/// Model ids (+ export fingerprint) behind a render, for the provenance sidecar.
+fn stem_models(track: &Track, p: &ParamValues) -> Vec<String> {
+    if !track.uses_stems(p) {
+        return vec![];
+    }
+    track
+        .stem_data()
+        .map(|d| {
+            let fp = crate::separate::installed(&d.model).map(|m| m.fingerprint()).unwrap_or_default();
+            vec![format!("{}@{fp}", d.model)]
+        })
+        .unwrap_or_default()
 }
 
 fn safe_name(s: &str) -> String {
@@ -166,7 +181,7 @@ pub fn export(track: &Track, params: &ParamValues, engine: EngineKind, opts: &Ex
             }
         };
         p.sanitize();
-        let r = session::render_for(track, &p, engine, &target, &opts.room, progress)?;
+        let r = session::render_for(track, &p, engine, &target, &opts.room, &opts.edits, progress)?;
         progress.stage(format!("Writing {label}"));
         let layout = &r.out_layout;
         let (order, mask) = layout.wav_order().unwrap_or_else(|| ((0..layout.channels()).collect(), 0));
@@ -186,6 +201,10 @@ pub fn export(track: &Track, params: &ParamValues, engine: EngineKind, opts: &Ex
                 res?;
             }
         }
+        let models = stem_models(track, &p);
+        let separation = track.uses_stems(&p).then(|| track.stem_data()).flatten().map(|d| {
+            format!("{} · character {:.0}%", d.plan.describe(), p.f("separation_character") * 100.0)
+        });
         let prov = Provenance {
             app: APP_NAME.into(),
             version: VERSION.into(),
@@ -201,7 +220,9 @@ pub fn export(track: &Track, params: &ParamValues, engine: EngineKind, opts: &Ex
             bits: opts.bits.n(),
             integrated_lufs: r.report.b_lufs,
             true_peak_dbtp: r.report.b_true_peak_db,
-            models: vec![],
+            models,
+            separation,
+            layers: opts.edits.overrides.clone(),
         };
         let side = out.with_extension("atmosify.json");
         std::fs::write(&side, serde_json::to_string_pretty(&prov)?)?;

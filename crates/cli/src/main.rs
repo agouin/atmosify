@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use atmosify_core::project::Project;
 use atmosify_core::{EngineKind, Layout, ParamSchema, ParamValues, PresetLibrary, RoomProfile};
 use atmosify_engine::export::{self, Bits, ExportOptions, FileFormat};
 use atmosify_engine::playback::{OutputDevice, PlayBuf, Player};
-use atmosify_engine::{Progress, Target, Track, hdmi, ingest, qc, session, testgen};
+use atmosify_engine::separate::{self, Device};
+use atmosify_engine::{Progress, SceneEdits, Target, Track, hdmi, ingest, qc, session, testgen};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -18,6 +20,9 @@ struct Cli {
     /// Room profile TOML (default: the built-in living-room-v6a).
     #[arg(long, global = true)]
     room: Option<PathBuf>,
+    /// Where stem separation runs: auto (CUDA if available), cpu, cuda. Default: $ATMOSIFY_DEVICE or auto.
+    #[arg(long, global = true)]
+    sep_device: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -40,7 +45,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Render to one or more layouts and write files.
+    /// Render to one or more layouts and write files. FILE may be a `.atmosify.toml` project.
     Render {
         file: PathBuf,
         #[command(flatten)]
@@ -114,6 +119,21 @@ enum Cmd {
         knobs: Knobs,
         #[arg(long, default_value = "5.1.2-rh")]
         layout: String,
+        /// Preview the stem-based scene (4 stems) instead of the DSP-only one.
+        #[arg(long)]
+        stems: bool,
+    },
+    /// List separation models: installed or not, and how to install (DESIGN §8.3a).
+    Models,
+    /// Separate a song into stems (cached), print levels and timing; optionally write the stems.
+    Separate {
+        file: PathBuf,
+        /// Draft | High | Max (Separation quality).
+        #[arg(long, default_value = "High")]
+        quality: String,
+        /// Write the stems (as separated, plus the Wiener-consistent ones and the residual) as FLAC here.
+        #[arg(long)]
+        write: Option<PathBuf>,
     },
     /// Time the knob-change re-render path (decomposition cached) for a file.
     Bench {
@@ -128,6 +148,31 @@ fn load_room(path: &Option<PathBuf>) -> Result<RoomProfile> {
         Some(p) => RoomProfile::load(p).map_err(|e| anyhow::anyhow!("room profile {}: {e}", p.display())),
         None => Ok(RoomProfile::living_room()),
     }
+}
+
+fn sep_device(flag: &Option<String>) -> Device {
+    match flag.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("cpu") => Device::Cpu,
+        Some("cuda") | Some("gpu") => Device::Cuda,
+        Some(_) => Device::Auto,
+        None => Device::from_env(),
+    }
+}
+
+/// Load a track and, when the knobs use stems and a model is installed, separate it (cached).
+fn load_track(file: &Path, p: &ParamValues, device: Device, pr: &Progress) -> Result<Track> {
+    let track = Track::load(file, pr)?;
+    if p.b("use_stems") {
+        match track.separate_for(p, device, pr)? {
+            Some(d) => {
+                pr.stage("done");
+                let how = if d.seconds > 0.0 { format!("on {} in {:.1} s", d.device, d.seconds) } else { "from the stem cache".into() };
+                eprintln!("\r\x1b[KStems: {} {how}, unexplained residual {:.1} dB re the mix", d.plan.describe(), d.residual_db);
+            }
+            None => eprintln!("\r\x1b[KNo separation model installed: DSP-only layers (see `atmosify models`)"),
+        }
+    }
+    Ok(track)
 }
 
 fn resolve_knobs(k: &Knobs) -> Result<(ParamValues, EngineKind, String)> {
@@ -219,6 +264,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
     let cli = Cli::parse();
     let room = load_room(&cli.room)?;
+    let sep = sep_device(&cli.sep_device);
     match cli.cmd {
         Cmd::Info { file, json } => {
             let probe = ingest::probe(&file)?;
@@ -237,7 +283,25 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Render { file, knobs, layouts, format, bits, out } => {
-            let (p, engine, preset_name) = resolve_knobs(&knobs)?;
+            let (mut p, mut engine, mut preset_name) = resolve_knobs(&knobs)?;
+            let mut edits = SceneEdits::default();
+            let mut file = file;
+            if file.to_string_lossy().ends_with(".atmosify.toml") {
+                let proj = Project::load(&file).with_context(|| format!("loading {}", file.display()))?;
+                let (base, e, name) = resolve_knobs(&Knobs { preset: proj.preset.clone(), set: vec![] })?;
+                p = proj.edits.over(&base);
+                for kv in &knobs.set {
+                    let (key, val) = kv.split_once('=').context("--set expects KNOB=VALUE")?;
+                    let def = ParamSchema::get().def(key.trim()).with_context(|| format!("unknown knob `{key}`"))?;
+                    p.set(def.id, def.parse(val).with_context(|| format!("bad value `{val}` for {key}"))?);
+                }
+                (engine, preset_name) = (e, name);
+                edits.overrides = proj.layers.clone();
+                if let Some(a) = proj.accents.clone() {
+                    edits.accents = a;
+                }
+                file = proj.input.clone();
+            }
             let opts = ExportOptions {
                 targets: layouts.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
                 format: if format.eq_ignore_ascii_case("wav") { FileFormat::Wav } else { FileFormat::Flac },
@@ -245,9 +309,10 @@ fn main() -> Result<()> {
                 out_dir: out,
                 room: room.clone(),
                 preset_name,
+                edits,
             };
             let files = with_progress(|pr| {
-                let track = Track::load(&file, pr)?;
+                let track = load_track(&file, &p, sep, pr)?;
                 export::export(&track, &p, engine, &opts, pr)
             })?;
             for f in files {
@@ -267,8 +332,8 @@ fn main() -> Result<()> {
                 (Target::Speakers(l.clone()), l)
             };
             let (track, r) = with_progress(|pr| {
-                let track = Track::load(&file, pr)?;
-                let r = session::render_for(&track, &p, engine, &target, &room, pr)?;
+                let track = load_track(&file, &p, sep, pr)?;
+                let r = session::render_for(&track, &p, engine, &target, &room, &SceneEdits::default(), pr)?;
                 Ok((track, r))
             })?;
             eprintln!(
@@ -328,8 +393,9 @@ fn main() -> Result<()> {
         }
         Cmd::Null { file, layout } => {
             let l = room.resolve(&Layout::builtin(&layout).context("unknown layout")?);
-            let track = with_progress(|p| Track::load(&file, p))?;
             let lib = PresetLibrary::builtin();
+            let track = with_progress(|p| load_track(&file, &lib.balanced().resolve(), sep, p))?;
+            println!("layers: {}", if track.stem_data().is_some() { "stems (+ residual)" } else { "DSP-only" });
             for preset in &lib.presets {
                 let db = session::null_test(&track, &l, &preset.resolve(), preset.engine)?;
                 println!("{:<18} {:>8.1} dB  {}", preset.name, db, if db <= -90.0 { "PASS" } else { "FAIL" });
@@ -372,10 +438,14 @@ fn main() -> Result<()> {
             let st = player.status();
             println!("streamed {seconds} s of digital silence · xruns {} · {}", st.xruns, st.error.unwrap_or_else(|| "ok".into()));
         }
-        Cmd::Scene { knobs, layout } => {
+        Cmd::Scene { knobs, layout, stems } => {
             let (p, engine, name) = resolve_knobs(&knobs)?;
             let l = room.resolve(&Layout::builtin(&layout).context("unknown layout")?);
-            let ctx = atmosify_engine::placement::SceneCtx { layout: &l, rate: atmosify_core::PROJECT_RATE, len: 0 };
+            let info = atmosify_engine::placement::preview_stems(&["drums", "bass", "other", "vocals"]);
+            let mut ctx = atmosify_engine::placement::SceneCtx::new(&l, atmosify_core::PROJECT_RATE, 0);
+            if stems {
+                ctx.stems = Some(&info);
+            }
             let scene = atmosify_engine::placement::build_scene(&ctx, &p, engine);
             let panner = atmosify_engine::panner::Panner::new(&l);
             println!("{name} → {} ({} objects)", l.name, scene.objects.len());
@@ -384,19 +454,88 @@ fn main() -> Result<()> {
                 let pos = o.first_pos();
                 let g = if o.fx.lfe_only { vec![] } else { panner.gains_vec(pos, 0.0) };
                 let gs: Vec<String> = g.iter().map(|v| if *v < 1e-3 { "  .  ".into() } else { format!("{v:5.2}") }).collect();
-                println!("{:<22} {:<9} {:>22} {:>7.1}  {}", o.name, format!("{:?}", o.role), format!("({:+.2},{:+.2},{:.2})", pos.x, pos.y, pos.z), o.first_gain_db().max(-99.0), gs.join(" "));
+                println!("{:<26} {:<9} {:>22} {:>7.1}  {}", o.name, format!("{:?}", o.role), format!("({:+.2},{:+.2},{:.2})", pos.x, pos.y, pos.z), o.first_gain_db().max(-99.0), gs.join(" "));
+            }
+        }
+        Cmd::Models => {
+            let dir = separate::models_dir().map(|d| d.display().to_string()).unwrap_or_default();
+            println!("models directory: {dir}");
+            for (e, inst) in separate::catalog() {
+                let status = match &inst {
+                    Some(m) => format!("installed ({} net{}, {})", m.models.len(), if m.models.len() == 1 { "" } else { "s" }, m.fingerprint()),
+                    None => "not installed".into(),
+                };
+                let q = if e.quality.is_empty() { String::new() } else { format!(" · quality {}", e.quality.join("/")) };
+                println!("{:<12} {:<52} {}{q}", e.id, e.name, status);
+                println!("             stems {} · {} Hz · {} · {}", e.stems.join(", "), e.rate, e.hf_repo, e.license);
+                if inst.is_none() {
+                    println!("             install: {}", separate::install_hint(&e.id));
+                }
+            }
+            for q in ["Draft", "High", "Max"] {
+                println!("{q:<6} → {}", separate::plan_for(q).map(|p| p.describe()).unwrap_or_else(|| "(no model installed)".into()));
             }
         }
         Cmd::Bench { file, preset } => {
             let (p, engine, _) = resolve_knobs(&Knobs { preset, set: vec![] })?;
             let t0 = std::time::Instant::now();
-            let track = Track::load(&file, &Progress::default())?;
-            println!("load (decode/cache + QA + decomposition): {} ms · {:.1} s of audio", t0.elapsed().as_millis(), track.audio.duration_s());
+            let track = load_track(&file, &p, sep, &Progress::default())?;
+            println!("load (decode/cache + QA + decomposition + stems): {} ms · {:.1} s of audio", t0.elapsed().as_millis(), track.audio.duration_s());
+            if track.uses_stems(&p) {
+                let t1 = std::time::Instant::now();
+                track.layers_for(&p, None)?;
+                println!("stem layers (Wiener blend + per-stem split): {} ms", t1.elapsed().as_millis());
+            }
+            let edits = SceneEdits::default();
             for target in [Target::Speakers(room.live_layout()), Target::Speakers(Layout::builtin("7.1.4").unwrap()), Target::Binaural] {
                 for _ in 0..2 {
-                    let r = session::render_for(&track, &p, engine, &target, &room, &Progress::default())?;
+                    let r = session::render_for(&track, &p, engine, &target, &room, &edits, &Progress::default())?;
                     println!("re-render {:<9} {:>5} ms  ({} objects, B {:.1} LUFS)", r.target.name(), r.report.ms, r.report.objects, r.report.b_lufs);
                 }
+            }
+        }
+        Cmd::Separate { file, quality, write } => {
+            let plan = separate::plan_for(&quality).context("no separation model installed (see `atmosify models`)")?;
+            let mut p = PresetLibrary::builtin().balanced().resolve();
+            p.set("separation_quality", atmosify_core::Value::Choice(quality.clone()));
+            let (track, data) = with_progress(|pr| {
+                let track = Track::load(&file, pr)?;
+                let d = track.separate(&plan, sep, pr)?;
+                Ok((track, d))
+            })?;
+            println!("{} · {} · {}", track.display_name(), data.plan.describe(), data.device);
+            if data.seconds > 0.0 {
+                println!("separated {:.1} s of audio in {:.1} s ({:.1}× real time)", track.audio.duration_s(), data.seconds, track.audio.duration_s() as f32 / data.seconds);
+            } else {
+                println!("loaded from the stem cache");
+            }
+            let db = |x: &[f32]| 20.0 * atmosify_dsp::rms(x).max(1e-9).log10();
+            for (i, n) in data.names.iter().enumerate() {
+                let a = &data.activity[i];
+                let active = a.db.iter().filter(|v| **v > a.threshold_db).count() as f32 / a.db.len().max(1) as f32;
+                println!("{n:<8} {:>6.1} dB  active {:>3.0}% of the song", db(&data.raw[i].l).max(db(&data.raw[i].r)), active * 100.0);
+            }
+            println!("unexplained residual (mix − Σ stems): {:.1} dB re the mix · {} cymbal crashes", data.residual_db, data.crashes.len());
+            if let Some(dir) = write {
+                std::fs::create_dir_all(&dir)?;
+                let base = track.display_name();
+                let (blend, res) = atmosify_engine::stems::blend(&data, &track.audio, 1.0);
+                let rate = track.rate();
+                let put = |label: String, s: &ingest::Stereo| -> Result<()> {
+                    let wav = dir.join(format!(".{label}.tmp.wav"));
+                    export::write_wav(&wav, &[&s.l, &s.r], rate, Bits::S24, 0x3)?;
+                    let out = dir.join(format!("{label}.flac"));
+                    let r = export::wav_to_flac(&wav, &track.path, &out, false);
+                    let _ = std::fs::remove_file(&wav);
+                    r?;
+                    println!("{}", out.display());
+                    Ok(())
+                };
+                for (i, n) in data.names.iter().enumerate() {
+                    put(format!("{base} [{n}]"), &data.raw[i])?;
+                    put(format!("{base} [{n}, consistent]"), &blend[i])?;
+                }
+                put(format!("{base} [residual, consistent]"), &res)?;
             }
         }
         Cmd::Devices => {

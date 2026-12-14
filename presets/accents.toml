@@ -1,0 +1,48 @@
+# Built-in accent rules (DESIGN §9.5). Active when the *Accents* knob is on; amounts scale with
+# Immersion. `mode` empty = the *Default accent mode* knob (copy / move).
+#
+# Element accents (Phase 2) fire on stem activity and drum events. Section accents need the
+# structure analysis (Phase 3) and stay inert until it lands.
+
+[[accent]]
+id = "instrumental-bloom"
+name = "Instrumental bloom"
+when = { stem = "vocals", active = false, min_s = 4.0 }
+layer = "other.pads"
+to = "overhead"
+amount = 0.5
+fade_s = 1.5
+release_s = 1.0
+
+[[accent]]
+id = "crash-lift"
+name = "Crash lift"
+when = { event = "crash" }
+layer = "drums.cym"
+to = "heights"
+mode = "copy"
+amount = 0.6
+fade_s = 0.01
+release_s = 1.2
+
+[[accent]]
+id = "vocal-entry-air"
+name = "Vocal entry: reverb up"
+when = { stem = "vocals", active = true, min_s = 2.0 }
+layer = "vocals.amb"
+to = "overhead"
+mode = "copy"
+amount = 0.3
+fade_s = 0.8
+release_s = 1.5
+
+[[accent]]
+id = "chorus-lift"
+name = "Chorus lift"
+when = { section = ["chorus"] }
+layer = "vocals.amb"
+to = "front_heights"
+mode = "copy"
+amount = 0.7
+fade_s = 1.0
+release_s = 1.0

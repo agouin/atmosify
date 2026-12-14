@@ -23,6 +23,28 @@ pub fn role_color(r: Role) -> Color32 {
         Role::Mirror => Color32::from_rgb(0xe0, 0x80, 0xb0),
         Role::Lfe => Color32::from_rgb(0xe0, 0x50, 0x50),
         Role::Matrix => Color32::from_rgb(0xe0, 0x98, 0x40),
+        Role::Pad => Color32::from_rgb(0x9a, 0x8c, 0xf0),
+        Role::Residual => Color32::from_gray(150),
+    }
+}
+
+/// Colour of a layer group (stems, or the DSP-only groups).
+pub fn group_color(g: &str) -> Color32 {
+    match g {
+        "vocals" => Color32::from_rgb(0xf2, 0x7a, 0x9a),
+        "drums" => Color32::from_rgb(0xf0, 0xb4, 0x50),
+        "bass" => Color32::from_rgb(0xc0, 0x80, 0x50),
+        "other" => Color32::from_rgb(0x4f, 0xc3, 0xc7),
+        "guitar" => Color32::from_rgb(0x80, 0xd0, 0x70),
+        "piano" => Color32::from_rgb(0x9a, 0x8c, 0xf0),
+        "residual" => Color32::from_gray(150),
+        "direct" => role_color(Role::Direct),
+        "ambience" => role_color(Role::Ambience),
+        "low" => role_color(Role::Low),
+        "air" => role_color(Role::Air),
+        "mirror" => Color32::from_rgb(0xc0, 0x60, 0xe8),
+        "lfe" => role_color(Role::Lfe),
+        _ => role_color(Role::Matrix),
     }
 }
 
@@ -35,6 +57,8 @@ pub fn role_name(r: Role) -> &'static str {
         Role::Mirror => "mirror",
         Role::Lfe => "LFE",
         Role::Matrix => "matrix",
+        Role::Pad => "pads (sustained)",
+        Role::Residual => "residual",
     }
 }
 

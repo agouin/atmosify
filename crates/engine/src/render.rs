@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow};
 use atmosify_core::geom::db_to_lin;
 use atmosify_core::{Layout, ParamValues, Scene};
 use atmosify_dsp::decorr::Velvet;
-use atmosify_dsp::dynamics::{self, LimiterReport};
+use atmosify_dsp::dynamics::{self, DeEsser, LimiterReport};
 use atmosify_dsp::loudness::{self, channel_weight};
 use atmosify_dsp::{Biquad, Chain};
 use rayon::prelude::*;
@@ -35,7 +35,19 @@ struct Prepared<'a> {
     delay: usize,
     decor: Option<(Velvet, f32)>,
     chain: Chain,
+    deess: Option<DeEsser>,
     blocks: Vec<PBlock>,
+}
+
+impl Prepared<'_> {
+    /// Audible anywhere in `[c0, c1)`: a block there has gain, or glides in from one that had.
+    fn active_in(&self, c0: usize, c1: usize) -> bool {
+        self.blocks.iter().enumerate().any(|(i, b)| {
+            b.start < c1
+                && b.end > c0
+                && (b.gains.iter().any(|g| *g != 0.0) || (i > 0 && b.interp > 0 && self.blocks[i - 1].gains.iter().any(|g| *g != 0.0)))
+        })
+    }
 }
 
 fn prepare<'a>(scene: &Scene, layers: &'a LayerSet, layout: &Layout) -> Result<Vec<Prepared<'a>>> {
@@ -82,6 +94,7 @@ fn prepare<'a>(scene: &Scene, layers: &'a LayerSet, layout: &Layout) -> Result<V
             delay: (fx.delay_ms.max(0.0) * 1e-3 * rate).round() as usize,
             decor: (fx.decorrelate > 0.0).then(|| (Velvet::new(scene.rate, fx.decorr_seed, 25.0, 1000.0), fx.decorrelate.min(1.0))),
             chain,
+            deess: (fx.deess > 0.0).then(|| DeEsser::new(scene.rate, fx.deess)),
             blocks,
         });
     }
@@ -112,10 +125,10 @@ fn render_chunk(objs: &[Prepared], c0: usize, c1: usize, n_ch: usize) -> Vec<Vec
     let mut v: Vec<f32> = Vec::with_capacity(n + WARM);
     for o in objs {
         // Skip objects with no active block in this chunk.
-        if !o.blocks.iter().any(|b| b.start < c1 && b.end > c0 && b.gains.iter().any(|g| *g != 0.0)) {
+        if !o.active_in(c0, c1) {
             continue;
         }
-        let iir = !o.chain.is_empty();
+        let iir = !o.chain.is_empty() || o.deess.is_some();
         let w0 = if iir { c0.saturating_sub(WARM) } else { c0 };
         x.clear();
         x.extend((w0..c1).map(|t| if t >= o.delay { o.src[t - o.delay] * o.sign } else { 0.0 }));
@@ -133,9 +146,12 @@ fn render_chunk(objs: &[Prepared], c0: usize, c1: usize, n_ch: usize) -> Vec<Vec
             let (a, b) = ((1.0 - amt).sqrt(), amt.sqrt());
             x.iter_mut().zip(&v).for_each(|(x, v)| *x = a * *x + b * v);
         }
-        if iir {
+        if !o.chain.is_empty() {
             let mut ch = o.chain.clone();
             ch.process_buf(&mut x);
+        }
+        if let Some(d) = &o.deess {
+            d.clone().process_buf(&mut x);
         }
         let x = &x[c0 - w0..];
         for (bi, b) in o.blocks.iter().enumerate() {

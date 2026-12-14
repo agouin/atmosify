@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::accents::Accent;
+use crate::overrides::Overrides;
 use crate::params::ParamValues;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +40,12 @@ pub struct Project {
     pub room: Option<String>,
     #[serde(default)]
     pub export: ExportSettings,
+    /// Per-layer overrides (Manual / per-layer panel).
+    #[serde(default, skip_serializing_if = "Overrides::is_empty")]
+    pub layers: Overrides,
+    /// Accent rules; `None` = the built-in set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accents: Option<Vec<Accent>>,
 }
 
 impl Project {
@@ -77,4 +85,42 @@ pub struct Provenance {
     pub integrated_lufs: f32,
     pub true_peak_dbtp: f32,
     pub models: Vec<String>,
+    /// Separation settings (model · shifts · overlap · character), when stems were used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separation: Option<String>,
+    #[serde(default, skip_serializing_if = "Overrides::is_empty")]
+    pub layers: Overrides,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Vec3;
+
+    #[test]
+    fn project_roundtrips_layers_and_accents() {
+        let mut layers = Overrides::default();
+        let v = layers.entry("vocals");
+        v.gain_db = -2.5;
+        v.pos = Some(Vec3::new(0.2, 0.8, 0.3));
+        v.anchor = Some(0.25);
+        let mut accents = crate::accents::builtin();
+        accents[0].enabled = false;
+        let p = Project {
+            input: "song.flac".into(),
+            input_hash: "abc".into(),
+            preset: "stage".into(),
+            edits: ParamValues::default(),
+            room: None,
+            export: ExportSettings::default(),
+            layers,
+            accents: Some(accents),
+        };
+        let s = toml::to_string_pretty(&p).unwrap();
+        let back: Project = toml::from_str(&s).unwrap();
+        assert_eq!(back, p);
+        // Old project files (no layers/accents) still load.
+        let old: Project = toml::from_str("input = \"a.flac\"\npreset = \"balanced\"\n").unwrap();
+        assert!(old.layers.is_empty() && old.accents.is_none());
+    }
 }

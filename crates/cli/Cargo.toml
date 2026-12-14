@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 atmosify-core.workspace = true
 atmosify-engine.workspace = true
+atmosify-dsp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

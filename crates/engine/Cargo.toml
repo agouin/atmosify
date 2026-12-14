@@ -24,6 +24,8 @@ alsa.workspace = true
 blake3.workspace = true
 directories.workspace = true
 realfft.workspace = true
+ort.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 ebur128.workspace = true

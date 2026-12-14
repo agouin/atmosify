@@ -1,10 +1,11 @@
 //! The timeline (DESIGN §14.1): sections, waveform with playhead and preview loop, beats, stems.
-//! Sections, beats and stem activity are Phase 2–3 and drawn as hatched placeholders.
+//! Stem activity (Phase 2) is drawn per stem with cymbal crashes marked; sections and beats are
+//! Phase 3 and drawn as hatched placeholders.
 
 use atmosify_engine::ingest::fmt_time;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::app::App;
+use crate::app::{App, SepStatus};
 use crate::theme;
 
 const LABEL_W: f32 = 74.0;
@@ -107,7 +108,75 @@ pub fn show(ui: &mut Ui, app: &mut App) {
 
     let (r, p) = lane(ui, "Beats", 12.0);
     hatch(&p, r, "beats / bars (Phase 3)");
-    let (r, p) = lane(ui, "Stems", 16.0);
-    hatch(&p, r, "vocals · drums · bass · other activity (Phase 2: neural stems)");
+    stems_lane(ui, app, dur);
     let _ = Pos2::ZERO;
+}
+
+fn stems_lane(ui: &mut Ui, app: &App, dur: f64) {
+    let data = app.track.as_ref().and_then(|t| t.stem_data());
+    let Some(d) = data else {
+        let (r, p) = lane(ui, "Stems", 16.0);
+        let msg = match &app.sep {
+            SepStatus::Running(plan, pr) => {
+                let (stage, f) = pr.get();
+                let done = Rect::from_min_max(r.min, pos2(r.left() + r.width() * f, r.bottom()));
+                p.rect_filled(r, 2.0, Color32::from_gray(28));
+                p.rect_filled(done, 2.0, theme::ACCENT_DIM);
+                format!("{stage} · {} · {:.0}%", plan.model, f * 100.0)
+            }
+            SepStatus::NoModel => {
+                hatch(&p, r, "");
+                "no separation model installed (Stems & separation → Models…)".into()
+            }
+            SepStatus::Failed(e) => {
+                hatch(&p, r, "");
+                format!("separation failed: {e}")
+            }
+            SepStatus::Off if !app.params.b("use_stems") => {
+                hatch(&p, r, "");
+                "Use stems is off".into()
+            }
+            _ => {
+                hatch(&p, r, "");
+                "vocals · drums · bass · other".into()
+            }
+        };
+        p.text(r.center(), Align2::CENTER_CENTER, msg, FontId::proportional(11.0), Color32::from_gray(190));
+        return;
+    };
+    let row_h = 7.0;
+    let h = row_h * d.names.len() as f32 + 2.0;
+    let (r, p) = lane(ui, "Stems", h.max(16.0));
+    p.rect_filled(r, 2.0, Color32::from_gray(16));
+    let live = app.stems_live();
+    for (i, (name, act)) in d.names.iter().zip(&d.activity).enumerate() {
+        let y0 = r.top() + 1.0 + i as f32 * row_h;
+        let c = theme::group_color(name).gamma_multiply(if live { 1.0 } else { 0.4 });
+        let cols = r.width().max(1.0) as usize;
+        let n = act.db.len().max(1);
+        for col in 0..cols {
+            let (a, b) = (col * n / cols, ((col + 1) * n / cols).max(col * n / cols + 1).min(n));
+            let lvl = act.db[a..b].iter().copied().fold(-120f32, f32::max);
+            if lvl <= act.threshold_db {
+                continue;
+            }
+            let t = ((lvl - act.threshold_db) / 25.0).clamp(0.15, 1.0);
+            let x = r.left() + col as f32 + 0.5;
+            p.line_segment([pos2(x, y0 + row_h - 1.0 - (row_h - 2.0) * t), pos2(x, y0 + row_h - 1.0)], Stroke::new(1.0, c));
+        }
+    }
+    // Cymbal crashes (element-accent triggers).
+    for e in &d.crashes {
+        let x = r.left() + (e.time_s / dur) as f32 * r.width();
+        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, theme::group_color("drums").gamma_multiply(0.7)));
+    }
+    let x = r.left() + (app.position_s() / dur) as f32 * r.width();
+    p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1.0, Color32::from_white_alpha(140)));
+    let tip = format!(
+        "{} · {}\n{}\nbars: activity above each stem's threshold · ticks: cymbal crashes",
+        d.names.join(" · "),
+        d.plan.describe(),
+        if live { "in use" } else { "not in use (Use stems is off)" }
+    );
+    ui.interact(r, ui.scope_id().with("stems-lane"), Sense::hover()).on_hover_text(tip);
 }

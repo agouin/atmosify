@@ -188,3 +188,78 @@ mod tests {
         assert!(r.max_gr_db > 3.0);
     }
 }
+
+/// Split-band de-esser for one channel (DESIGN §2.2: horn tweeters reveal sibilance). The band
+/// above ~5.5 kHz is turned down while it dominates the signal (its share of the power above
+/// `THRESH`), by up to `depth` × 12 dB. LR4 split, so low + high recombine to an all-pass.
+/// Stateful and sample-by-sample, so the renderer can warm it up like its IIR filters.
+#[derive(Clone, Debug)]
+pub struct DeEsser {
+    lo: crate::Chain,
+    hi: crate::Chain,
+    env_hi: f32,
+    env_all: f32,
+    att: f32,
+    rel: f32,
+    depth: f32,
+}
+
+impl DeEsser {
+    const THRESH: f32 = 0.3;
+    const CROSSOVER_HZ: f32 = 5500.0;
+
+    pub fn new(rate: u32, depth: f32) -> DeEsser {
+        let fs = rate as f32;
+        let coef = |ms: f32| (-1.0 / (ms * 1e-3 * fs)).exp();
+        DeEsser {
+            lo: crate::Chain::lr4_lowpass(fs, Self::CROSSOVER_HZ),
+            hi: crate::Chain::lr4_highpass(fs, Self::CROSSOVER_HZ),
+            env_hi: 0.0,
+            env_all: 0.0,
+            att: coef(1.0),
+            rel: coef(60.0),
+            depth: depth.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn process_buf(&mut self, buf: &mut [f32]) {
+        let floor = crate::biquad_floor();
+        let max_cut = 10f32.powf(-12.0 * self.depth / 20.0);
+        for v in buf.iter_mut() {
+            let x = *v;
+            let (l, h) = (self.lo.process(x), self.hi.process(x));
+            let (ph, pa) = (h * h, x * x);
+            let fol = |env: f32, p: f32, att: f32, rel: f32| if p > env { att * env + (1.0 - att) * p } else { rel * env + (1.0 - rel) * p };
+            self.env_hi = fol(self.env_hi, ph, self.att, self.rel);
+            self.env_all = fol(self.env_all, pa, self.att, self.rel);
+            let share = self.env_hi / (self.env_all + floor);
+            let g = if share > Self::THRESH { (Self::THRESH / share).sqrt().powf(self.depth * 2.0).max(max_cut) } else { 1.0 };
+            *v = l + g * h;
+        }
+    }
+}
+
+#[cfg(test)]
+mod deess_tests {
+    use super::*;
+
+    #[test]
+    fn deesser_cuts_sibilance_and_leaves_tones() {
+        let rate = 48_000u32;
+        let n = rate as usize;
+        let tone: Vec<f32> = (0..n).map(|i| 0.3 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / rate as f32).sin()).collect();
+        let hiss: Vec<f32> = {
+            let mut x = crate::pink_noise(n, 4);
+            let mut hp = crate::Chain::lr4_highpass(rate as f32, 7000.0);
+            hp.process_buf(&mut x);
+            x.iter().map(|v| v * 6.0).collect()
+        };
+        let mut a = tone.clone();
+        DeEsser::new(rate, 1.0).process_buf(&mut a);
+        let mut b = hiss.clone();
+        DeEsser::new(rate, 1.0).process_buf(&mut b);
+        let db = |x: &[f32], y: &[f32]| 20.0 * (crate::rms(&x[n / 4..]) / crate::rms(&y[n / 4..])).log10();
+        assert!(db(&a, &tone).abs() < 0.5, "tone changed {:.2} dB", db(&a, &tone));
+        assert!(db(&b, &hiss) < -6.0, "hiss only {:.2} dB", db(&b, &hiss));
+    }
+}

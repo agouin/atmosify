@@ -7,8 +7,10 @@ use std::sync::Arc;
 use atmosify_core::{EngineKind, Layout, ParamValues, RoomProfile, Scene};
 use atmosify_engine::export::{self, ExportOptions};
 use atmosify_engine::playback::PlayBuf;
+use atmosify_engine::separate::{Device, SepPlan};
 use atmosify_engine::session::{self, RenderReport};
-use atmosify_engine::{Progress, Target, Track};
+use atmosify_engine::stems::StemData;
+use atmosify_engine::{Progress, SceneEdits, Target, Track};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 /// A finished render, without its planar audio (moved into the play buffers).
@@ -19,6 +21,8 @@ pub struct RenderInfo {
     pub scene_layout: Layout,
     pub scene: Scene,
     pub report: RenderReport,
+    /// Rendered from stems (vs the DSP-only layers).
+    pub stems: bool,
 }
 
 pub struct RenderDone {
@@ -30,6 +34,7 @@ pub struct RenderDone {
 pub enum Msg {
     Loaded { seq: u64, result: Result<Arc<Track>, String> },
     Rendered { seq: u64, result: Result<RenderDone, String> },
+    Separated { seq: u64, result: Result<Arc<StemData>, String> },
     Exported(Result<Vec<PathBuf>, String>),
 }
 
@@ -59,22 +64,33 @@ impl Worker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn render(&self, seq: u64, track: Arc<Track>, params: ParamValues, engine: EngineKind, target: Target, room: RoomProfile, progress: Arc<Progress>) {
+    pub fn render(&self, seq: u64, track: Arc<Track>, params: ParamValues, engine: EngineKind, target: Target, room: RoomProfile, edits: SceneEdits, progress: Arc<Progress>) {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let result = session::render_for(&track, &params, engine, &target, &room, &progress)
+            let stems = track.uses_stems(&params);
+            let result = session::render_for(&track, &params, engine, &target, &room, &edits, &progress)
                 .map(|mut r| {
                     let rate = track.rate();
                     let b = Arc::new(PlayBuf::from_planar(&std::mem::take(&mut r.b), rate));
                     let a = Arc::new(PlayBuf::from_planar(&std::mem::take(&mut r.a), rate));
                     RenderDone {
-                        info: Arc::new(RenderInfo { target: r.target, out_layout: r.out_layout, scene_layout: r.scene_layout, scene: r.scene, report: r.report }),
+                        info: Arc::new(RenderInfo { target: r.target, out_layout: r.out_layout, scene_layout: r.scene_layout, scene: r.scene, report: r.report, stems }),
                         a,
                         b,
                     }
                 })
                 .map_err(err_text);
             let _ = tx.send(Msg::Rendered { seq, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Separate the track into stems (or load them from the cache) in the background.
+    pub fn separate(&self, seq: u64, track: Arc<Track>, plan: SepPlan, device: Device, progress: Arc<Progress>) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let result = track.separate(&plan, device, &progress).map_err(err_text);
+            let _ = tx.send(Msg::Separated { seq, result });
             ctx.request_repaint();
         });
     }
