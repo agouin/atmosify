@@ -13,8 +13,9 @@ use atmosify_core::project::Provenance;
 use atmosify_core::{APP_NAME, EngineKind, Layout, ParamValues, RoomProfile, VERSION, Value};
 use atmosify_dsp::XorShift;
 
+use crate::atmos::{self, AtmosConfig};
 use crate::progress::Progress;
-use crate::session::{self, SceneEdits, Target, Track};
+use crate::session::{self, Rendered, SceneEdits, Target, Track};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileFormat {
@@ -49,6 +50,13 @@ impl Bits {
 /// Write planar `chans` (file order) as WAVE_FORMAT_EXTENSIBLE with `mask`, dithered (TPDF)
 /// when ≤ 24-bit.
 pub fn write_wav(path: &Path, chans: &[&[f32]], rate: u32, bits: Bits, mask: u32) -> Result<()> {
+    write_wav_with(path, chans, rate, bits, mask, Some(0xD17))
+}
+
+/// [`write_wav`] with an explicit TPDF dither seed (`None`: no dither, so digital silence stays
+/// digital silence). Files written side by side (mono stems for MediaConvert) use distinct
+/// seeds so their dither is uncorrelated.
+pub fn write_wav_with(path: &Path, chans: &[&[f32]], rate: u32, bits: Bits, mask: u32, dither_seed: Option<u32>) -> Result<()> {
     let n_ch = chans.len() as u16;
     let frames = chans.first().map_or(0, |c| c.len());
     let (bps, fmt_guid_tag): (u16, u16) = match bits {
@@ -80,7 +88,8 @@ pub fn write_wav(path: &Path, chans: &[&[f32]], rate: u32, bits: Bits, mask: u32
     w.write_all(&[0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71])?;
     w.write_all(b"data")?;
     w.write_all(&(data_len as u32).to_le_bytes())?;
-    let mut rng = XorShift::new(0xD17);
+    let mut rng = XorShift::new(dither_seed.unwrap_or(0));
+    let dither = dither_seed.is_some();
     let scale = match bits {
         Bits::S16 => 32_768.0f32,
         _ => 8_388_608.0,
@@ -91,7 +100,8 @@ pub fn write_wav(path: &Path, chans: &[&[f32]], rate: u32, bits: Bits, mask: u32
             match bits {
                 Bits::F32 => w.write_all(&v.to_le_bytes())?,
                 Bits::S16 | Bits::S24 => {
-                    let q = (v * scale + rng.tpdf()).round().clamp(-scale, scale - 1.0) as i32;
+                    let d = if dither { rng.tpdf() } else { 0.0 };
+                    let q = (v * scale + d).round().clamp(-scale, scale - 1.0) as i32;
                     if bits == Bits::S16 {
                         w.write_all(&(q as i16).to_le_bytes())?;
                     } else {
@@ -140,6 +150,8 @@ pub struct ExportOptions {
     pub room: RoomProfile,
     pub preset_name: String,
     pub edits: SceneEdits,
+    /// AWS MediaConvert settings for the real-Atmos targets (`atmos`, `atmos-7.1.4`, …).
+    pub atmos: Option<AtmosConfig>,
 }
 
 /// Model ids (+ export fingerprint) behind a render, for the provenance sidecar.
@@ -160,13 +172,57 @@ fn safe_name(s: &str) -> String {
     s.chars().map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect()
 }
 
+struct ProvCtx<'a> {
+    track: &'a Track,
+    engine: EngineKind,
+    opts: &'a ExportOptions,
+}
+
+impl ProvCtx<'_> {
+    fn provenance(&self, p: &ParamValues, r: &Rendered, label: &str, channel_order: Vec<String>, bits: u8) -> Provenance {
+        let track = self.track;
+        let separation = track.uses_stems(p).then(|| track.stem_data()).flatten().map(|d| {
+            format!("{} · character {:.0}%", d.plan.describe(), p.f("separation_character") * 100.0)
+        });
+        Provenance {
+            app: APP_NAME.into(),
+            version: VERSION.into(),
+            input: track.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            input_hash: track.hash.clone(),
+            preset: self.opts.preset_name.clone(),
+            engine: format!("{:?}", self.engine),
+            params: p.clone(),
+            layout: label.to_string(),
+            channel_order,
+            room: self.opts.room.id.clone(),
+            rate: track.rate(),
+            bits,
+            integrated_lufs: r.report.b_lufs,
+            true_peak_dbtp: r.report.b_true_peak_db,
+            models: stem_models(track, p),
+            separation,
+            layers: self.opts.edits.overrides.clone(),
+            atmos: None,
+            structure: {
+                let a = self.opts.edits.analysis_for(track);
+                Some(atmosify_core::project::Structure { source: a.source.clone(), edited: a.edited, tempo_bpm: a.tempo_bpm, sections: a.sections.clone() })
+            },
+        }
+    }
+}
+
 /// Render and write every target. Returns the written files.
 pub fn export(track: &Track, params: &ParamValues, engine: EngineKind, opts: &ExportOptions, progress: &Progress) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(&opts.out_dir)?;
+    let ctx = ProvCtx { track, engine, opts };
     let mut written = vec![];
     let base = safe_name(&track.display_name());
     for id in &opts.targets {
         progress.check()?;
+        if let Some(layout) = atmos::target_layout(id, &opts.room)? {
+            written.push(export_atmos(&ctx, params, layout, &base, progress)?);
+            continue;
+        }
         let (target, label, mut p) = match id.to_ascii_lowercase().as_str() {
             "stereo" | "2.0-original" => (Target::Speakers(Layout::builtin("2.0").unwrap()), "Stereo".to_string(), {
                 // "Original (remastered)": the identity render plus the remaster stage.
@@ -201,32 +257,55 @@ pub fn export(track: &Track, params: &ParamValues, engine: EngineKind, opts: &Ex
                 res?;
             }
         }
-        let models = stem_models(track, &p);
-        let separation = track.uses_stems(&p).then(|| track.stem_data()).flatten().map(|d| {
-            format!("{} · character {:.0}%", d.plan.describe(), p.f("separation_character") * 100.0)
-        });
-        let prov = Provenance {
-            app: APP_NAME.into(),
-            version: VERSION.into(),
-            input: track.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            input_hash: track.hash.clone(),
-            preset: opts.preset_name.clone(),
-            engine: format!("{engine:?}"),
-            params: p,
-            layout: label.clone(),
-            channel_order,
-            room: opts.room.id.clone(),
-            rate: track.rate(),
-            bits: opts.bits.n(),
-            integrated_lufs: r.report.b_lufs,
-            true_peak_dbtp: r.report.b_true_peak_db,
-            models,
-            separation,
-            layers: opts.edits.overrides.clone(),
-        };
-        let side = out.with_extension("atmosify.json");
-        std::fs::write(&side, serde_json::to_string_pretty(&prov)?)?;
+        let prov = ctx.provenance(&p, &r, &label, channel_order, opts.bits.n());
+        std::fs::write(out.with_extension("atmosify.json"), serde_json::to_string_pretty(&prov)?)?;
         written.push(out);
     }
     Ok(written)
+}
+
+/// Knobs for an Atmos feed. Dolby decoders play DD+ at its dialnorm, which MediaConvert sets
+/// from the measured loudness, so a loud master only costs dynamics (the AVR turns it down
+/// anyway): "Match source" becomes Dolby's music delivery level, −18 LUFS. An explicit target
+/// is kept.
+pub fn atmos_params(params: &ParamValues) -> ParamValues {
+    let mut p = params.clone();
+    if p.choice("loudness_target") == "Match source" {
+        p.set("loudness_target", Value::Choice("-18 LUFS".into()));
+    }
+    p
+}
+
+/// Real Dolby Atmos (§13.3): render the channel-based immersive feed, then encode it with AWS
+/// MediaConvert into `… [Atmos 5.1.4].mp4` next to the other renders.
+fn export_atmos(ctx: &ProvCtx, params: &ParamValues, layout: Layout, base: &str, progress: &Progress) -> Result<PathBuf> {
+    let opts = ctx.opts;
+    let cfg = opts.atmos.as_ref().context("real Atmos needs a one-time AWS setup: run `atmosify atmos setup`")?;
+    let mut p = atmos_params(params);
+    p.sanitize();
+    let label = format!("Atmos {}", layout.name);
+    let r = session::render_for(ctx.track, &p, ctx.engine, &Target::Speakers(layout), &opts.room, &opts.edits, progress)?;
+    let out = opts.out_dir.join(format!("{base} [{label}].mp4"));
+    let enc = atmos::encode(cfg, &r.b, &r.out_layout, ctx.track.rate(), &out, progress)?;
+    let order = atmos::SLOTS.iter().map(|s| s.to_string()).collect();
+    let mut prov = ctx.provenance(&p, &r, &label, order, 24);
+    prov.atmos = Some(enc.provenance());
+    std::fs::write(out.with_extension("atmosify.json"), serde_json::to_string_pretty(&prov)?)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atmos_feeds_master_to_the_dolby_music_level() {
+        let lib = atmosify_core::PresetLibrary::builtin();
+        let p = lib.balanced().resolve();
+        assert_eq!(p.choice("loudness_target"), "Match source");
+        assert_eq!(atmos_params(&p).choice("loudness_target"), "-18 LUFS");
+        let mut q = p.clone();
+        q.set("loudness_target", Value::Choice("-14 LUFS".into()));
+        assert_eq!(atmos_params(&q).choice("loudness_target"), "-14 LUFS");
+    }
 }

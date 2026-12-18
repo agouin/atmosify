@@ -1,12 +1,19 @@
 //! Atmosify engine (DESIGN §15.1): ingest (ffmpeg), DSP decomposition, the placement engine,
-//! rendering, live ALSA playback, export, QC, test signals and the knob journal.
-//! Shared by the `atmosify` CLI and the `atmosify-gui` app.
+//! rendering, live ALSA playback, export (including real Atmos via AWS MediaConvert and IEC 61937
+//! bitstream playback), QC, test signals and the knob journal.
+//! Shared by the `atmosify` CLI, the `atmosify-gui` app and the `atmosify-player`.
 
+pub mod analysis;
+pub mod atmos;
+pub mod bitstream;
 pub mod decompose;
+pub mod director;
 pub mod export;
+pub mod handoff;
 pub mod hdmi;
 pub mod ingest;
 pub mod journal;
+pub mod library;
 pub mod panner;
 pub mod placement;
 pub mod playback;

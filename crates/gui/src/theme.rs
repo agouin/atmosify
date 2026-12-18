@@ -84,3 +84,21 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
     });
 }
+
+/// Colour of a section label on the timeline.
+pub fn section_color(l: &atmosify_core::SectionLabel) -> Color32 {
+    use atmosify_core::SectionLabel::*;
+    match l {
+        Intro => Color32::from_rgb(0x5a, 0x7a, 0xb0),
+        Verse => Color32::from_rgb(0x3f, 0xa8, 0xa0),
+        PreChorus => Color32::from_rgb(0xc8, 0xa0, 0x40),
+        Chorus => Color32::from_rgb(0xd0, 0x5a, 0x9a),
+        Bridge => Color32::from_rgb(0x90, 0x6c, 0xd8),
+        Solo => Color32::from_rgb(0x6c, 0xb8, 0x50),
+        Breakdown => Color32::from_rgb(0x58, 0x88, 0x98),
+        Build => Color32::from_rgb(0xe0, 0x80, 0x38),
+        Drop => Color32::from_rgb(0xe0, 0x48, 0x48),
+        Outro => Color32::from_rgb(0x60, 0x6c, 0x90),
+        Other(_) => Color32::from_gray(120),
+    }
+}

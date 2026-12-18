@@ -40,12 +40,18 @@ struct Prepared<'a> {
 }
 
 impl Prepared<'_> {
+    /// Blocks overlapping `[c0, c1)` (blocks are sorted and contiguous).
+    fn range(&self, c0: usize, c1: usize) -> std::ops::Range<usize> {
+        let a = self.blocks.partition_point(|b| b.end <= c0);
+        let z = self.blocks.partition_point(|b| b.start < c1);
+        a..z.max(a)
+    }
+
     /// Audible anywhere in `[c0, c1)`: a block there has gain, or glides in from one that had.
     fn active_in(&self, c0: usize, c1: usize) -> bool {
-        self.blocks.iter().enumerate().any(|(i, b)| {
-            b.start < c1
-                && b.end > c0
-                && (b.gains.iter().any(|g| *g != 0.0) || (i > 0 && b.interp > 0 && self.blocks[i - 1].gains.iter().any(|g| *g != 0.0)))
+        self.range(c0, c1).any(|i| {
+            let b = &self.blocks[i];
+            b.gains.iter().any(|g| *g != 0.0) || (i > 0 && b.interp > 0 && self.blocks[i - 1].gains.iter().any(|g| *g != 0.0))
         })
     }
 }
@@ -106,13 +112,31 @@ fn prepare<'a>(scene: &Scene, layers: &'a LayerSet, layout: &Layout) -> Result<V
             groups.entry(id).or_default().push(i);
         }
     }
+    // Blocks are matched by time (the partner's block playing at each block's start), so pairs
+    // with different automation (Director, accents) still normalise correctly.
+    let scales = |x: usize, y: usize, out: &[Prepared]| -> Vec<f32> {
+        out[x]
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(k, b)| {
+                let j = out[y].blocks.partition_point(|o| o.start <= b.start).saturating_sub(1);
+                let rho: f32 = unit[x][k].iter().zip(&unit[y][j.min(unit[y].len().saturating_sub(1))]).map(|(p, q)| p * q).sum();
+                1.0 / (1.0 + rho.max(0.0)).sqrt()
+            })
+            .collect()
+    };
     for idx in groups.values().filter(|v| v.len() == 2) {
         let (a, b) = (idx[0], idx[1]);
-        for k in 0..unit[a].len().min(unit[b].len()) {
-            let rho: f32 = unit[a][k].iter().zip(&unit[b][k]).map(|(x, y)| x * y).sum();
-            let s = 1.0 / (1.0 + rho.max(0.0)).sqrt();
-            out[a].blocks[k].gains.iter_mut().for_each(|g| *g *= s);
-            out[b].blocks[k].gains.iter_mut().for_each(|g| *g *= s);
+        if unit[a].is_empty() || unit[b].is_empty() {
+            continue;
+        }
+        let (sa, sb) = (scales(a, b, &out), scales(b, a, &out));
+        for (blk, s) in out[a].blocks.iter_mut().zip(sa) {
+            blk.gains.iter_mut().for_each(|g| *g *= s);
+        }
+        for (blk, s) in out[b].blocks.iter_mut().zip(sb) {
+            blk.gains.iter_mut().for_each(|g| *g *= s);
         }
     }
     Ok(out)
@@ -154,7 +178,8 @@ fn render_chunk(objs: &[Prepared], c0: usize, c1: usize, n_ch: usize) -> Vec<Vec
             d.clone().process_buf(&mut x);
         }
         let x = &x[c0 - w0..];
-        for (bi, b) in o.blocks.iter().enumerate() {
+        for bi in o.range(c0, c1) {
+            let b = &o.blocks[bi];
             let (s, e) = (b.start.max(c0), b.end.min(c1));
             if s >= e {
                 continue;

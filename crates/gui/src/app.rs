@@ -1,18 +1,20 @@
 //! Application state and logic. Drawing lives in `views`, `room` and `timeline`.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use atmosify_core::project::{ExportSettings, Project};
-use atmosify_core::{EngineKind, LayerOverride, Layout, ParamSchema, ParamValues, Preset, PresetLibrary, RoomProfile, Value};
+use atmosify_core::{Analysis, EngineKind, LayerOverride, Layout, ParamSchema, ParamValues, Preset, PresetLibrary, RoomProfile, Value};
+use atmosify_engine::atmos::{self, AtmosConfig};
 use atmosify_engine::export::{Bits, ExportOptions, FileFormat};
 use atmosify_engine::hdmi::{self, HdmiPcm};
 use atmosify_engine::playback::{OutputDevice, PlayBuf, Player};
 use atmosify_engine::separate::{self, Device, SepPlan};
 use atmosify_engine::stems::StemData;
-use atmosify_engine::{Progress, SceneEdits, Target, Track, ingest, journal};
+use atmosify_engine::{Progress, SceneEdits, Target, Track, bitstream, handoff, ingest, journal};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -57,10 +59,75 @@ impl Output {
     }
 }
 
+/// Simple mode (the default: one slider, DESIGN §14.2) or Advanced (every knob, §14.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    #[default]
+    Simple,
+    Advanced,
+}
+
+/// What Simple mode makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SimpleOutput {
+    /// Real Dolby Atmos via AWS MediaConvert (the room's Atmos feed → DD+JOC .mp4).
+    #[default]
+    Atmos,
+    /// The room's live layout as lossless FLAC (5.1.2-RH: 8-ch PCM over HDMI).
+    Pcm,
+    Both,
+}
+
+impl SimpleOutput {
+    pub const ALL: [SimpleOutput; 3] = [SimpleOutput::Atmos, SimpleOutput::Pcm, SimpleOutput::Both];
+
+    pub fn targets(self, room: &RoomProfile) -> Vec<String> {
+        let pcm = room.live.layout.to_ascii_lowercase();
+        match self {
+            SimpleOutput::Atmos => vec!["atmos".into()],
+            SimpleOutput::Pcm => vec![pcm],
+            SimpleOutput::Both => vec!["atmos".into(), pcm],
+        }
+    }
+
+    pub fn label(self, room: &RoomProfile) -> String {
+        match self {
+            SimpleOutput::Atmos => "Dolby Atmos (AWS)".into(),
+            SimpleOutput::Pcm => format!("{} lossless", room.live_layout().name),
+            SimpleOutput::Both => "Both".into(),
+        }
+    }
+
+    pub fn uses_atmos(self) -> bool {
+        self != SimpleOutput::Pcm
+    }
+}
+
+/// The user's music folder: `~/Music` (XDG), else `~/Music` anyway. Songs are picked from here.
+pub fn default_music_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .map(|u| u.audio_dir().map(Path::to_path_buf).unwrap_or_else(|| u.home_dir().join("Music")))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The default Atmosify folder (renders; the Player's folder too): `~/Music/atmosify`.
+pub fn default_folder() -> PathBuf {
+    default_music_dir().join("atmosify")
+}
+
 /// Settings persisted between sessions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub mode: Mode,
+    /// The Atmosify folder: renders go here (both modes) and the Player plays from here.
+    /// `None`: `~/Music/atmosify`.
+    pub folder: Option<PathBuf>,
+    pub simple_output: SimpleOutput,
+    /// Faithful ↔ Wow slider position (Simple mode), 0…1.
+    pub slider: f32,
+    /// The user ticked "don't ask again" on the AWS cost confirmation.
+    pub atmos_skip_confirm: bool,
     pub output: Output,
     pub hdmi_device: String,
     pub room_path: Option<PathBuf>,
@@ -77,6 +144,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            mode: Mode::Simple,
+            folder: None,
+            simple_output: SimpleOutput::Atmos,
+            // Max Wow: the in-room favourite so far (first real-Atmos listen, 2026-12-13).
+            slider: 1.0,
+            atmos_skip_confirm: false,
             output: Output::Hdmi,
             hdmi_device: "auto".into(),
             room_path: None,
@@ -107,6 +180,25 @@ pub struct Dialogs {
     pub settings: bool,
     pub about_qa: bool,
     pub models: bool,
+    /// Confirm the AWS MediaConvert cost before a real-Atmos export.
+    pub atmos_confirm: bool,
+}
+
+/// An Atmos (or other Dolby) file being bitstreamed to the AVR.
+pub struct BitstreamRun {
+    pub path: PathBuf,
+    pub stop: Arc<AtomicBool>,
+    /// Stopped because the Player asked for the HDMI output.
+    pub evicted: Arc<AtomicBool>,
+    pub pos_ms: Arc<AtomicU64>,
+    pub duration_s: f64,
+    pub info: String,
+}
+
+impl BitstreamRun {
+    pub fn position_s(&self) -> f64 {
+        self.pos_ms.load(Ordering::Relaxed) as f64 / 1000.0
+    }
 }
 
 /// Neural stems for the loaded song (Phase 2).
@@ -146,6 +238,9 @@ pub struct App {
     pub bufs: Option<(Arc<PlayBuf>, Arc<PlayBuf>)>,
     pub export_progress: Option<Arc<Progress>>,
     pub exported: Vec<PathBuf>,
+    /// Real-Atmos (AWS MediaConvert) settings from `atmosify atmos setup`; `None` until then.
+    pub atmos: Option<AtmosConfig>,
+    pub bitstream: Option<BitstreamRun>,
 
     pub player: Option<Player>,
     pub player_error: Option<String>,
@@ -166,6 +261,10 @@ pub struct App {
     pub dialogs: Dialogs,
     /// Output changed while playing: resume once the new render arrives.
     pub resume_after_render: bool,
+    /// Play was pressed while another app held the HDMI output: retry until this deadline.
+    pub play_retry: Option<Instant>,
+    /// Render was pressed while the stems are still separating: export when they arrive.
+    pub pending_export: bool,
     /// Knob edits not yet journaled: one entry per knob once the edit settles, not per frame.
     pending_journal: std::collections::BTreeMap<String, Value>,
     /// Per-layer overrides and accent rules (saved with the project).
@@ -174,9 +273,25 @@ pub struct App {
     pub sep: SepStatus,
     /// The layer group open in the per-layer panel.
     pub layer_sel: Option<String>,
+    /// The section selected on the timeline (index into the current analysis).
+    pub section_sel: Option<usize>,
 }
 
 const SETTINGS_KEY: &str = "atmosify-settings";
+
+/// Result of opening the live player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opened {
+    Ready,
+    /// The device is held by another program (maybe the Player: a handoff was requested).
+    Busy,
+    Failed,
+}
+
+/// The anchor preset at slider position `t`, if `t` is on one.
+fn anchor_id(t: f32) -> Option<&'static str> {
+    [(0.0, "max-faithful"), (0.5, "balanced"), (1.0, "max-wow")].into_iter().find(|(a, _)| (t - a).abs() < 1e-4).map(|(_, id)| id)
+}
 
 /// Knob values equal within float noise (sliders round-trip through f64 and step rounding).
 pub fn same(a: &Value, b: &Value) -> bool {
@@ -189,7 +304,13 @@ pub fn same(a: &Value, b: &Value) -> bool {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
         crate::theme::apply(&cc.egui_ctx);
-        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
+        let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
+        // One folder for both modes now: an older Advanced export folder becomes the Atmosify
+        // folder; a project's own folder only lasts while it's open.
+        let legacy = settings.export_dir.take();
+        if settings.folder.is_none() {
+            settings.folder = legacy;
+        }
         let mut lib = PresetLibrary::builtin();
         let mut toasts = vec![];
         if let Some(d) = ingest::config_dir() {
@@ -226,6 +347,11 @@ impl App {
             bufs: None,
             export_progress: None,
             exported: vec![],
+            atmos: AtmosConfig::load().unwrap_or_else(|e| {
+                toasts.push(Toast { text: format!("Atmos config: {e:#}"), error: true, at: Instant::now() });
+                None
+            }),
+            bitstream: None,
             player: None,
             player_error: None,
             hdmi,
@@ -242,16 +368,69 @@ impl App {
             toasts,
             dialogs: Dialogs { snapshot_slider: 0.5, ..Default::default() },
             resume_after_render: false,
+            play_retry: None,
+            pending_export: false,
             pending_journal: Default::default(),
             edits: SceneEdits::default(),
             sep_gen: 0,
             sep: SepStatus::Off,
             layer_sel: None,
+            section_sel: None,
         };
+        if app.settings.mode == Mode::Simple {
+            app.set_character_force(app.settings.slider);
+        }
         if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
             app.open(path);
         }
         app
+    }
+
+    // ── Mode, Atmosify folder, Player ───────────────────────────────────────────
+
+    /// Where renders go (and the Player looks).
+    pub fn folder(&self) -> PathBuf {
+        self.settings.folder.clone().unwrap_or_else(default_folder)
+    }
+
+    pub fn pick_folder(&mut self) {
+        let cur = self.folder();
+        let start = if cur.is_dir() { cur } else { cur.parent().map(Path::to_path_buf).unwrap_or_else(default_music_dir) };
+        if let Some(d) = rfd::FileDialog::new().set_directory(start).pick_folder() {
+            self.settings.folder = Some(d);
+            self.settings.export_dir = None;
+        }
+    }
+
+    pub fn set_mode(&mut self, m: Mode) {
+        self.settings.mode = m;
+    }
+
+    /// Open `atmosify-player` (next to this binary, else on PATH) on the Atmosify folder.
+    pub fn open_player(&mut self) {
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name("atmosify-player"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("atmosify-player"));
+        let dir = self.folder();
+        match std::process::Command::new(&exe).arg(&dir).spawn() {
+            Ok(mut child) => {
+                // Reap it when it exits (no zombie while the GUI stays open).
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.toast(format!("Player opened on {}", dir.display()));
+            }
+            Err(e) => self.error(format!("Opening the Player ({}): {e}", exe.display())),
+        }
+    }
+
+    /// Show the render folder in the file manager.
+    pub fn show_folder(&mut self, dir: &Path) {
+        if let Err(e) = std::process::Command::new("xdg-open").arg(dir).spawn() {
+            self.error(format!("xdg-open: {e}"));
+        }
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -269,9 +448,7 @@ impl App {
             "Audio",
             &["flac", "wav", "mp3", "ogg", "opus", "m4a", "aac", "aiff", "aif", "alac", "wv", "ape"],
         );
-        if let Some(dir) = &self.settings.last_dir {
-            d = d.set_directory(dir);
-        }
+        d = d.set_directory(self.settings.last_dir.clone().filter(|p| p.is_dir()).unwrap_or_else(default_music_dir));
         if let Some(p) = d.pick_file() {
             self.open(p);
         }
@@ -281,8 +458,9 @@ impl App {
         if path.extension().is_some_and(|e| e == "toml") && path.to_string_lossy().ends_with(".atmosify.toml") {
             return self.load_project(path);
         }
-        // A plain song starts without per-layer edits (projects restore theirs after this).
+        // A plain song starts without per-layer or structure edits (projects restore theirs).
         self.edits.overrides = Default::default();
+        self.edits.analysis = None;
         self.layer_sel = None;
         self.open_audio(path);
     }
@@ -302,6 +480,8 @@ impl App {
         self.exported.clear();
         self.cursor_s = 0.0;
         self.loop_region = None;
+        self.section_sel = None;
+        self.pending_export = false;
         self.cancel_separation();
         self.sep = SepStatus::Off;
         self.worker.load(self.load_gen, path, progress);
@@ -379,6 +559,75 @@ impl App {
         self.mark_dirty();
     }
 
+    // ── Structure (Phase 3) ─────────────────────────────────────────────────────
+
+    /// The structure in use: edited/imported, else the track's own analysis.
+    pub fn analysis(&self) -> Option<Arc<Analysis>> {
+        let t = self.track.as_ref()?;
+        Some(self.edits.analysis_for(t))
+    }
+
+    /// Change the structure (timeline editor): a copy is edited, marked edited and re-tiled.
+    pub fn edit_analysis(&mut self, f: impl FnOnce(&mut Analysis)) {
+        let Some(cur) = self.analysis() else { return };
+        let mut a = (*cur).clone();
+        f(&mut a);
+        if a == *cur {
+            return;
+        }
+        a.edited = true;
+        a.normalize();
+        if let Some(i) = self.section_sel
+            && i >= a.sections.len()
+        {
+            self.section_sel = a.sections.len().checked_sub(1);
+        }
+        self.pending_journal.insert("sections".into(), Value::Choice(a.label_summary()));
+        self.edits.analysis = Some(Arc::new(a));
+        self.mark_dirty();
+    }
+
+    /// Back to Atmosify's own analysis (drops edits and imports).
+    pub fn reset_analysis(&mut self) {
+        if self.edits.analysis.take().is_some() {
+            self.section_sel = None;
+            self.mark_dirty();
+        }
+    }
+
+    pub fn import_analysis_dialog(&mut self) {
+        let Some(track) = self.track.clone() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("Analysis (JSON, Audacity labels)", &["json", "txt", "lab"]).pick_file() else { return };
+        match atmosify_engine::analysis::import::import(&path, track.audio.duration_s()) {
+            Ok(imp) => {
+                let fmt = imp.format;
+                let a = imp.apply(&track.analysis());
+                let n = a.sections.len();
+                self.edits.analysis = Some(Arc::new(a));
+                self.section_sel = None;
+                self.mark_dirty();
+                self.toast(format!("Imported {n} sections ({fmt}) from {}", path.file_name().unwrap_or_default().to_string_lossy()));
+            }
+            Err(e) => self.error(format!("Import: {e:#}")),
+        }
+    }
+
+    pub fn export_analysis_dialog(&mut self) {
+        let (Some(track), Some(a)) = (self.track.clone(), self.analysis()) else { return };
+        let stem = track.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(path) = rfd::FileDialog::new()
+            .set_directory(track.path.parent().unwrap_or(std::path::Path::new(".")))
+            .set_file_name(format!("{stem}.analysis.json"))
+            .save_file()
+        else {
+            return;
+        };
+        match serde_json::to_string_pretty(&*a).map_err(std::io::Error::other).and_then(|t| std::fs::write(&path, t)) {
+            Ok(()) => self.toast(format!("Saved {}", path.display())),
+            Err(e) => self.error(format!("Export analysis: {e}")),
+        }
+    }
+
     // ── Presets & knobs ─────────────────────────────────────────────────────────
 
     pub fn select_preset(&mut self, id: &str) {
@@ -409,10 +658,56 @@ impl App {
         if (t - self.character).abs() < 1e-4 {
             return;
         }
+        self.set_character_force(t);
+    }
+
+    /// Every knob from the Faithful ↔ Wow slider (the anchors, §9.6). At an anchor the preset
+    /// becomes that anchor, so Advanced mode shows it unmodified.
+    pub fn set_character_force(&mut self, t: f32) {
+        let t = t.clamp(0.0, 1.0);
         self.character = t;
+        self.settings.slider = t;
+        self.engine = EngineKind::Parametric;
         self.params = self.lib.anchors.at(t);
+        if let Some(p) = anchor_id(t).and_then(|id| self.lib.get(id)).cloned() {
+            self.preset_id = p.id.clone();
+            self.preset_values = p.resolve();
+        }
         self.mark_dirty();
         self.ensure_stems();
+    }
+
+    /// The knobs (or per-layer / structure / accent edits) differ from what the slider sets:
+    /// something was changed in Advanced mode.
+    pub fn is_custom(&self) -> bool {
+        let at = self.lib.anchors.at(self.character);
+        let knobs = ParamSchema::get().params.iter().any(|d| match (self.params.get(d.id), at.get(d.id)) {
+            (Some(a), Some(b)) => !same(a, b),
+            (a, b) => a != b,
+        });
+        knobs
+            || self.engine != EngineKind::Parametric
+            || !self.edits.overrides.0.is_empty()
+            || self.edits.analysis.as_ref().is_some_and(|a| a.edited)
+            || self.edits.accents != atmosify_core::accents::builtin()
+    }
+
+    /// Back to exactly what the slider sets (drops Advanced edits).
+    pub fn reset_to_slider(&mut self) {
+        self.edits.overrides = Default::default();
+        self.edits.analysis = None;
+        self.edits.accents = atmosify_core::accents::builtin();
+        self.layer_sel = None;
+        self.section_sel = None;
+        self.set_character_force(self.character);
+    }
+
+    /// The name a render made at slider position `t` carries (sidecar `preset`).
+    pub fn character_name(&self) -> String {
+        match anchor_id(self.character).and_then(|id| self.lib.get(id)) {
+            Some(p) => p.name.clone(),
+            None => format!("Faithful ↔ Wow {:.0}%", self.character * 100.0),
+        }
     }
 
     pub fn set_param(&mut self, id: &str, v: Value) {
@@ -552,6 +847,37 @@ impl App {
             self.cursor_s = p.position() as f64 / self.rate() as f64;
         }
         self.player = None;
+        self.play_retry = None;
+    }
+
+    /// Send an AC-3 / E-AC-3 (Atmos) / TrueHD file to the AVR untouched (IEC 61937). Closes the
+    /// live player first: both need the same HDMI PCM.
+    pub fn bitstream(&mut self, path: PathBuf) {
+        if self.bitstream.is_some() {
+            return;
+        }
+        self.stop_playback();
+        match bitstream::prepare(&path, &self.settings.hdmi_device, self.room.live.monitor_name.as_deref()) {
+            Ok(info) => {
+                let run = BitstreamRun {
+                    path: path.clone(),
+                    stop: Arc::default(),
+                    evicted: Arc::default(),
+                    pos_ms: Arc::default(),
+                    duration_s: info.duration_s,
+                    info: info.describe(),
+                };
+                self.worker.bitstream(info, path, run.stop.clone(), run.evicted.clone(), run.pos_ms.clone());
+                self.bitstream = Some(run);
+            }
+            Err(e) => self.error(format!("Bitstream: {e:#}")),
+        }
+    }
+
+    pub fn stop_bitstream(&mut self) {
+        if let Some(b) = &self.bitstream {
+            b.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     fn device(&mut self) -> Result<OutputDevice, String> {
@@ -576,15 +902,20 @@ impl App {
     }
 
     /// Make sure the player is open for the current output and holds the current buffers.
-    fn ensure_player(&mut self) -> bool {
-        let Some((a, b)) = self.bufs.clone() else { return false };
+    fn ensure_player(&mut self) -> Opened {
+        let Some((a, b)) = self.bufs.clone() else { return Opened::Failed };
         if let Some(p) = &self.player {
             if p.channels == b.channels {
-                return true;
+                return Opened::Ready;
             }
             self.stop_playback();
         }
-        match self.device().and_then(|d| Player::open(d, b.channels, b.rate).map_err(|e| format!("{e:#}"))) {
+        let hdmi = self.settings.output.is_hdmi();
+        let opened = match self.device() {
+            Ok(d) => Player::open(d, b.channels, b.rate).map_err(|e| (atmosify_engine::playback::is_busy(&e), format!("{e:#}"))),
+            Err(e) => Err((false, e)),
+        };
+        match opened {
             Ok(p) => {
                 p.set_buffers(Some(a), Some(b));
                 p.set_b_active(self.b_active);
@@ -592,29 +923,58 @@ impl App {
                 p.set_mute_mask(self.mute);
                 p.seek((self.cursor_s * self.rate() as f64) as u64);
                 self.apply_loop_to(&p);
+                // The exclusive HDMI output goes to the Player when it asks for it.
+                if hdmi {
+                    p.release_on_request();
+                }
                 self.player_error = None;
                 self.player = Some(p);
-                true
+                Opened::Ready
             }
-            Err(e) => {
+            // Maybe the Player holds it: ask it to let go, and retry from `poll`.
+            Err((true, e)) => {
+                self.player_error = Some(e);
+                Opened::Busy
+            }
+            Err((false, e)) => {
                 self.player_error = Some(e.clone());
                 self.error(e);
-                false
+                Opened::Failed
             }
         }
     }
 
-    pub fn toggle_play(&mut self) {
-        if self.is_playing() {
-            if let Some(p) = &self.player {
-                p.pause();
-            }
-        } else if self.ensure_player() {
-            let p = self.player.as_ref().unwrap();
+    fn start_playing(&mut self) {
+        if let Some(p) = &self.player {
             if p.position() >= p.duration_frames() {
                 p.seek(0);
             }
             p.play();
+        }
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.bitstream.is_some() {
+            return self.error("Stop the Atmos bitstream first (■ in the Export panel)");
+        }
+        if self.is_playing() {
+            if let Some(p) = &self.player {
+                p.pause();
+            }
+            return;
+        }
+        if self.play_retry.is_some() {
+            // A second press while waiting for the device cancels the wait.
+            self.play_retry = None;
+            return;
+        }
+        match self.ensure_player() {
+            Opened::Ready => self.start_playing(),
+            Opened::Busy => {
+                handoff::request();
+                self.play_retry = Some(Instant::now() + handoff::WAIT);
+            }
+            Opened::Failed => {}
         }
     }
 
@@ -684,22 +1044,91 @@ impl App {
 
     // ── Export ──────────────────────────────────────────────────────────────────
 
+    /// What Render / Atmosify makes: the Export panel's ticks, or Simple mode's choice.
+    pub fn export_targets(&self) -> Vec<String> {
+        match self.settings.mode {
+            Mode::Advanced => self.settings.export_targets.iter().cloned().collect(),
+            Mode::Simple => self.settings.simple_output.targets(&self.room),
+        }
+    }
+
+    /// Real-Atmos targets selected for export.
+    pub fn atmos_targets(&self) -> usize {
+        self.export_targets().iter().filter(|t| atmos::is_target(t)).count()
+    }
+
+    /// The export waits for the stems the knobs ask for (else it would render DSP-only).
+    pub fn waiting_for_stems(&self) -> bool {
+        self.pending_export && matches!(self.sep, SepStatus::Running(..))
+    }
+
+    /// Estimated MediaConvert cost of the selected Atmos targets for the loaded song.
+    pub fn atmos_estimate(&self) -> Option<f64> {
+        let cfg = self.atmos.as_ref()?;
+        Some(cfg.estimate_usd(self.duration_s()) * self.atmos_targets() as f64)
+    }
+
+    /// Render button: real-Atmos targets are billed to the user's AWS account, so ask first.
     pub fn export(&mut self) {
+        if self.atmos_targets() > 0 {
+            // Pick up a setup done while the app is open.
+            match AtmosConfig::load() {
+                Ok(c) => self.atmos = c,
+                Err(e) => return self.error(format!("Atmos config: {e:#}")),
+            }
+            if self.atmos.is_none() {
+                return self.error("Real Atmos needs a one-time AWS setup: run `atmosify atmos setup` in a terminal");
+            }
+            if !self.settings.atmos_skip_confirm {
+                self.dialogs.atmos_confirm = true;
+                return;
+            }
+        }
+        self.submit_export();
+    }
+
+    /// Confirmed: export now, or as soon as the stems are ready.
+    pub fn submit_export(&mut self) {
+        if self.track.is_none() {
+            return;
+        }
+        self.pending_export = true;
+        if !matches!(self.sep, SepStatus::Running(..)) {
+            self.pending_export = false;
+            if self.params.b("use_stems") && matches!(self.sep, SepStatus::Failed(_)) {
+                self.error("Stem separation failed: exporting the DSP-only render (Retry the stems first for the full one)");
+            }
+            self.start_export();
+        }
+    }
+
+    pub fn cancel_export(&mut self) {
+        self.pending_export = false;
+        if let Some(p) = &self.export_progress {
+            p.cancel();
+        }
+    }
+
+    /// Where the export goes: the Atmosify folder, or in Advanced mode a loaded project's own.
+    pub fn export_dir(&self) -> PathBuf {
+        match (self.settings.mode, &self.settings.export_dir) {
+            (Mode::Advanced, Some(d)) => d.clone(),
+            _ => self.folder(),
+        }
+    }
+
+    pub fn start_export(&mut self) {
         let Some(track) = self.track.clone() else { return };
-        let out_dir = self
-            .settings
-            .export_dir
-            .clone()
-            .or_else(|| track.path.parent().map(|p| p.join("atmosify")))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let simple = self.settings.mode == Mode::Simple;
         let opts = ExportOptions {
-            targets: self.settings.export_targets.iter().cloned().collect(),
-            format: if self.settings.export_flac { FileFormat::Flac } else { FileFormat::Wav },
-            bits: Bits::from_u8(self.settings.export_bits),
-            out_dir,
+            targets: self.export_targets(),
+            format: if simple || self.settings.export_flac { FileFormat::Flac } else { FileFormat::Wav },
+            bits: if simple { Bits::S24 } else { Bits::from_u8(self.settings.export_bits) },
+            out_dir: self.export_dir(),
             room: self.room.clone(),
-            preset_name: self.preset_name(),
+            preset_name: if simple && !self.is_custom() { self.character_name() } else { self.preset_name() },
             edits: self.edits.clone(),
+            atmos: self.atmos.clone(),
         };
         if opts.targets.is_empty() {
             return self.error("Pick at least one export target");
@@ -736,6 +1165,7 @@ impl App {
             },
             layers: self.edits.overrides.clone(),
             accents: (self.edits.accents != atmosify_core::accents::builtin()).then(|| self.edits.accents.clone()),
+            analysis: self.edits.analysis.as_deref().cloned(),
         };
         match proj.save(&path) {
             Ok(()) => {
@@ -765,6 +1195,7 @@ impl App {
                 let input = proj.input.clone();
                 self.edits.overrides = proj.layers.clone();
                 self.edits.accents = proj.accents.clone().unwrap_or_else(atmosify_core::accents::builtin);
+                self.edits.analysis = proj.analysis.clone().map(Arc::new);
                 self.layer_sel = None;
                 self.open_audio(input);
             }
@@ -844,6 +1275,10 @@ impl App {
                     Ok(d) => {
                         self.toast(format!("Stems ready: {} {}", d.plan.describe(), if d.seconds > 0.0 { format!("on {} in {:.0} s", d.device, d.seconds) } else { "from the stem cache".into() }));
                         self.sep = SepStatus::Ready(d);
+                        // The structure was re-analysed with the stems: the old selection may point elsewhere.
+                        if self.edits.analysis.is_none() {
+                            self.section_sel = None;
+                        }
                         self.mark_dirty();
                     }
                     Err(e) if e == "cancelled" => {}
@@ -852,6 +1287,14 @@ impl App {
                         self.sep = SepStatus::Failed(e);
                     }
                 },
+                Msg::Bitstreamed(res) => {
+                    if self.bitstream.take().is_some_and(|b| b.evicted.load(Ordering::Relaxed)) {
+                        self.toast("Stopped: the Atmosify Player took the HDMI output");
+                    }
+                    if let Err(e) = res {
+                        self.error(format!("Bitstream: {e}"));
+                    }
+                }
                 Msg::Exported(res) => {
                     self.export_progress = None;
                     match res {
@@ -866,9 +1309,22 @@ impl App {
                 _ => {}
             }
         }
-        // Debounced re-render after knob edits.
+        // The stems the export waits for have arrived (or failed: then it renders DSP-only).
+        if self.pending_export && !matches!(self.sep, SepStatus::Running(..)) && self.export_progress.is_none() {
+            self.pending_export = false;
+            if let SepStatus::Failed(e) = &self.sep {
+                self.error(format!("Stems failed ({e}): exporting the DSP-only render"));
+            }
+            self.start_export();
+        }
+        self.hdmi_handoff(ctx);
+        // Debounced re-render after knob edits. Without a song there's nothing to render (loading
+        // one renders anyway), and waiting would repaint every 50 ms for nothing.
+        if self.track.is_none() {
+            self.dirty_at = None;
+        }
         if let Some(t) = self.dirty_at {
-            if t.elapsed() >= Duration::from_millis(150) && self.track.is_some() {
+            if t.elapsed() >= Duration::from_millis(150) {
                 self.dirty_at = None;
                 self.start_render();
             } else {
@@ -891,12 +1347,41 @@ impl App {
         } else {
             self.meters.iter_mut().for_each(|m| *m *= 0.8);
         }
-        if self.load_progress.is_some() || self.render_progress.is_some() || self.export_progress.is_some() || matches!(self.sep, SepStatus::Running(..)) {
+        if self.load_progress.is_some()
+            || self.render_progress.is_some()
+            || self.export_progress.is_some()
+            || self.bitstream.is_some()
+            || matches!(self.sep, SepStatus::Running(..))
+        {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
         self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 12 } else { 5 }));
         if !self.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// The Player took the HDMI output (the live player let go on its own thread), and retry a
+    /// play that found the output busy.
+    fn hdmi_handoff(&mut self, ctx: &egui::Context) {
+        if self.player.as_ref().is_some_and(|p| p.evicted()) {
+            self.stop_playback();
+            self.toast("Paused: the Atmosify Player took the HDMI output");
+        }
+        if let Some(deadline) = self.play_retry {
+            match self.ensure_player() {
+                Opened::Ready => {
+                    self.play_retry = None;
+                    self.start_playing();
+                }
+                Opened::Busy if Instant::now() < deadline => ctx.request_repaint_after(Duration::from_millis(150)),
+                Opened::Busy => {
+                    self.play_retry = None;
+                    let e = self.player_error.clone().unwrap_or_default();
+                    self.error(e);
+                }
+                Opened::Failed => self.play_retry = None,
+            }
         }
     }
 

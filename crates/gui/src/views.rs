@@ -1,6 +1,9 @@
 //! Panels of the Advanced-mode window (DESIGN §14.1).
 
-use atmosify_core::{CURRENT_PHASE, Group, Kind, LayerOverride, ParamDef, ParamSchema, Role, Unit, Value, Vec3};
+use std::sync::LazyLock;
+
+use atmosify_core::director::{DirectorRules, MotionKind};
+use atmosify_core::{CURRENT_PHASE, Group, Kind, LayerOverride, ParamDef, ParamSchema, Role, SectionLabel, Unit, Value, Vec3};
 use atmosify_engine::ingest::fmt_time;
 use atmosify_engine::qa::Severity;
 use atmosify_engine::separate::{self, Device};
@@ -37,6 +40,9 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("◂ Simple").on_hover_text("Back to the one-slider view").clicked() {
+                app.set_mode(crate::app::Mode::Simple);
+            }
             if ui.button("⚙").on_hover_text("Settings: room profile, HDMI device").clicked() {
                 app.dialogs.settings = true;
             }
@@ -119,10 +125,11 @@ fn knob(ui: &mut Ui, app: &mut App, d: &ParamDef) {
     let cur = app.params.get(d.id).cloned().unwrap_or_else(|| d.default.clone());
     let preset = app.preset_values.get(d.id).cloned().unwrap_or_else(|| d.default.clone());
     let modified = !crate::app::same(&cur, &preset);
-    // Phase-3 knobs are inert; phase-2 knobs are inert until the song has stems.
+    // Phase-2 knobs are inert until the song has stems, phase-3 knobs until it has sections.
     let future = d.phase > CURRENT_PHASE;
     let needs_stems = d.phase == 2 && !app.stems_live() && d.id != "use_stems" && d.id != "separation_quality";
-    let inert = future || needs_stems;
+    let needs_sections = d.phase == 3 && app.analysis().is_none_or(|a| a.sections.is_empty());
+    let inert = future || needs_stems || needs_sections;
     let mut new: Option<Value> = None;
     ui.horizontal(|ui| {
         let dot = if modified { RichText::new("●").color(theme::MODIFIED) } else { RichText::new("●").color(Color32::TRANSPARENT) };
@@ -142,6 +149,8 @@ fn knob(ui: &mut Ui, app: &mut App, d: &ParamDef) {
             tip = format!("{tip}\n\nStored with presets and projects; audible from Phase {} (structure analysis).", d.phase);
         } else if needs_stems {
             tip = format!("{tip}\n\nAudible once the song has neural stems (see Stems & separation).");
+        } else if needs_sections {
+            tip = format!("{tip}\n\nNeeds the song's sections (none found: import an analysis below).");
         }
         tip.push_str(&format!("\n\nPreset value: {} · double-click to reset", d.format(&preset)));
         if lr.on_hover_text(tip.trim()).double_clicked() {
@@ -190,6 +199,8 @@ fn knob(ui: &mut Ui, app: &mut App, d: &ParamDef) {
             ui.label(RichText::new(format!("P{}", d.phase)).small().color(theme::MUTED));
         } else if needs_stems {
             ui.label(RichText::new("stems").small().color(theme::MUTED));
+        } else if needs_sections {
+            ui.label(RichText::new("sections").small().color(theme::MUTED));
         }
     });
     if let Some(v) = new {
@@ -212,11 +223,14 @@ pub fn knobs(ui: &mut Ui, app: &mut App) {
         let title = if n_mod > 0 { format!("{}  ● {n_mod}", g.label()) } else { g.label().to_string() };
         egui::CollapsingHeader::new(RichText::new(title).strong())
             .id_salt(g.label())
-            .default_open(g == Group::Spatial || g == Group::Stems)
+            .default_open(g == Group::Spatial || g == Group::Stems || g == Group::Sections)
             .open(open_only.as_ref().map(|o| g.label().to_lowercase().contains(o.as_str())))
             .show(ui, |ui| {
                 if g == Group::Stems {
                     stems_status(ui, app);
+                }
+                if g == Group::Sections {
+                    sections_panel(ui, app);
                 }
                 for d in defs {
                     knob(ui, app, d);
@@ -289,21 +303,236 @@ fn stems_status(ui: &mut Ui, app: &mut App) {
     });
 }
 
-/// The accent rules (§9.5): element accents now, section accents in Phase 3.
+static RULES: LazyLock<DirectorRules> = LazyLock::new(DirectorRules::builtin);
+
+/// Knobs a section can override the Director's delta of, with the delta range.
+const DELTA_KNOBS: [(&str, f32, f32); 5] =
+    [("immersion", -0.5, 0.5), ("height_level", -12.0, 12.0), ("surround_level", -12.0, 12.0), ("ambience_height_share", -0.5, 0.5), ("direct_elevation", -0.3, 0.3)];
+
+fn fmt_delta(id: &str, v: f32) -> String {
+    match ParamSchema::get().def(id).map(|d| &d.kind) {
+        Some(Kind::Num { unit: Unit::Db, .. }) => format!("{v:+.1} dB"),
+        Some(Kind::Num { unit: Unit::Percent, .. }) => format!("{:+.0}%", v * 100.0),
+        _ => format!("{v:+.2}"),
+    }
+}
+
+/// The structure (DESIGN §7.5): status, import/export, and the selected section's editor.
+fn sections_panel(ui: &mut Ui, app: &mut App) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let Some(a) = app.analysis() else {
+            ui.label(RichText::new("Open a song: its structure is analysed when it loads.").small().color(theme::MUTED));
+            return;
+        };
+        let src = match a.source.as_str() {
+            "dsp" => "DSP analysis".to_string(),
+            "stems" => "analysis with stems".to_string(),
+            s if s.starts_with("import:") => format!("imported ({})", &s[7..]),
+            s => s.to_string(),
+        };
+        ui.label(
+            RichText::new(format!(
+                "● {} sections · {} · {src}{}",
+                a.sections.len(),
+                a.tempo_bpm.map(|t| format!("{t:.1} BPM")).unwrap_or_else(|| "no steady beat".into()),
+                if a.edited { " · edited" } else { "" }
+            ))
+            .color(if a.sections.is_empty() { theme::WARN } else { theme::ACCENT }),
+        );
+        ui.horizontal(|ui| {
+            if ui.small_button("Import…").on_hover_text("All-In-One or SongFormer-style JSON, an Atmosify analysis JSON, or an Audacity label track").clicked() {
+                app.import_analysis_dialog();
+            }
+            if ui.small_button("Export…").on_hover_text("Save this structure as JSON (re-importable; `atmosify render --analysis`)").clicked() {
+                app.export_analysis_dialog();
+            }
+            if ui.add_enabled(app.edits.analysis.is_some(), egui::Button::new("Reset").small()).on_hover_text("Back to Atmosify's own analysis (drops your edits / the import)").clicked() {
+                app.reset_analysis();
+            }
+        });
+        // What the Director is doing now.
+        let depth = app.params.f("director_depth");
+        let motion = app.params.f("motion");
+        if let Some(i) = a.section_at(app.position_s()) {
+            let s = &a.sections[i];
+            let txt = match RULES.effective(s) {
+                None => format!("Now: {} · Director off here", s.title()),
+                Some(r) => {
+                    let d: Vec<String> = r.delta.iter().filter(|(_, v)| **v != 0.0).map(|(k, v)| format!("{} {}", short(k), fmt_delta(k, v * depth))).collect();
+                    let m = r.motion_kind(|m| m.param_id().is_none_or(|id| app.params.b(id))).filter(|_| motion > 0.0).map_or("static".into(), |m| format!("{} {:.0}%", m.name(), motion * 100.0));
+                    format!("Now: {} · {} · {m}", s.title(), if d.is_empty() { "no deltas".into() } else { d.join(", ") })
+                }
+            };
+            ui.label(RichText::new(txt).small()).on_hover_text("The Director's deltas at the current depth, and the motion");
+        }
+        let Some(i) = app.section_sel.filter(|i| *i < a.sections.len()) else {
+            ui.label(RichText::new("Click a section on the timeline to edit it; drag its edges to move them.").small().color(theme::MUTED));
+            return;
+        };
+        ui.separator();
+        let s = a.sections[i].clone();
+        ui.horizontal(|ui| {
+            if ui.add_enabled(i > 0, egui::Button::new("◀").small()).clicked() {
+                app.section_sel = Some(i - 1);
+            }
+            ui.label(RichText::new(format!("{}. {}", i + 1, s.title())).strong().color(theme::section_color(&s.label)));
+            if ui.add_enabled(i + 1 < a.sections.len(), egui::Button::new("▶").small()).clicked() {
+                app.section_sel = Some(i + 1);
+            }
+            ui.label(RichText::new(format!("{:.0}% sure", s.confidence * 100.0)).small().color(theme::MUTED));
+        });
+        let mut label = s.label.clone();
+        let mut start = s.start_s;
+        let mut end = s.end_s;
+        ui.horizontal(|ui| {
+            ui.label("Label");
+            egui::ComboBox::from_id_salt("section-label").selected_text(label.name().to_string()).width(110.0).show_ui(ui, |ui| {
+                for l in SectionLabel::all() {
+                    let name = l.name().to_string();
+                    ui.selectable_value(&mut label, l, name);
+                }
+            });
+            let mut cl = s.cluster.unwrap_or('?');
+            egui::ComboBox::from_id_salt("section-cluster").selected_text(cl.to_string()).width(36.0).show_ui(ui, |ui| {
+                for c in 'A'..='L' {
+                    ui.selectable_value(&mut cl, c, c.to_string());
+                }
+            });
+            if Some(cl) != s.cluster && cl != '?' {
+                app.edit_analysis(|x| x.sections[i].cluster = Some(cl));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("From");
+            ui.add_enabled(i > 0, egui::DragValue::new(&mut start).speed(0.05).custom_formatter(|v, _| fmt_secs(v)).range(0.0..=s.end_s));
+            ui.label("to");
+            ui.add_enabled(i + 1 < a.sections.len(), egui::DragValue::new(&mut end).speed(0.05).custom_formatter(|v, _| fmt_secs(v)).range(s.start_s..=a.duration_s));
+            ui.label(RichText::new(format!("{:.0} bars", a.bars_in(s.start_s, s.end_s))).small().color(theme::MUTED));
+        });
+        if label != s.label {
+            app.edit_analysis(|x| {
+                x.sections[i].label = label.clone();
+                x.sections[i].confidence = 1.0;
+            });
+        }
+        let min = a.bar_s().min(4.0);
+        if (start - s.start_s).abs() > 1e-6 {
+            let t = a.snap(start, 0.25 * a.bar_s(), true);
+            app.edit_analysis(|x| {
+                x.move_boundary(i, t, min);
+            });
+        }
+        if (end - s.end_s).abs() > 1e-6 {
+            let t = a.snap(end, 0.25 * a.bar_s(), true);
+            app.edit_analysis(|x| {
+                x.move_boundary(i + 1, t, min);
+            });
+        }
+        // Director overrides.
+        let mut ov = s.director.clone();
+        ui.checkbox(&mut ov.off, "Director off for this section").on_hover_text("This section plays the base knobs: no deltas, no motion");
+        let rule = RULES.for_label(&s.label).cloned().unwrap_or_default();
+        if !rule.intent.is_empty() {
+            ui.label(RichText::new(format!("{}: {}", s.label.name(), rule.intent)).small().color(theme::MUTED));
+        }
+        ui.add_enabled_ui(!ov.off, |ui| {
+            for (id, lo, hi) in DELTA_KNOBS {
+                let def = ParamSchema::get().def(id).unwrap();
+                let base = rule.delta.get(id).copied().unwrap_or(0.0);
+                let mut on = ov.delta.contains_key(id);
+                let mut v = ov.delta.get(id).copied().unwrap_or(base);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut on, "").on_hover_text("Override the label's delta for this section");
+                    ui.add_sized([118.0, 16.0], egui::Label::new(RichText::new(format!("Δ {}", def.label)).small()).truncate());
+                    let id_s = id.to_string();
+                    ui.add_enabled(on, egui::Slider::new(&mut v, lo..=hi).custom_formatter(move |x, _| fmt_delta(&id_s, x as f32)));
+                    if !on {
+                        ui.label(RichText::new(format!("rule {}", fmt_delta(id, base))).small().color(theme::MUTED));
+                    }
+                });
+                if on {
+                    ov.delta.insert(id.to_string(), v);
+                } else {
+                    ov.delta.remove(id);
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Motion");
+                let rule_m = rule.motion.first().and_then(|m| MotionKind::parse(m)).map_or("static", |m| m.name());
+                let cur = ov.motion.clone();
+                let text = cur.as_deref().and_then(MotionKind::parse).map_or(format!("rule ({rule_m})"), |m| m.name().to_string());
+                egui::ComboBox::from_id_salt("section-motion").selected_text(text).width(120.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_none(), format!("rule ({rule_m})")).clicked() {
+                        ov.motion = None;
+                    }
+                    for m in MotionKind::ALL {
+                        if ui.selectable_label(cur.as_deref() == Some(m.id()), m.name()).clicked() {
+                            ov.motion = Some(m.id().to_string());
+                        }
+                    }
+                });
+            });
+        });
+        if ov != s.director {
+            app.edit_analysis(|x| x.sections[i].director = ov.clone());
+        }
+        ui.horizontal(|ui| {
+            let pos = app.position_s();
+            let inside = pos > s.start_s + 0.25 && pos < s.end_s - 0.25;
+            if ui.add_enabled(inside, egui::Button::new("Split at playhead").small()).clicked() {
+                let t = a.snap(pos, 0.25 * a.bar_s(), true);
+                app.edit_analysis(|x| {
+                    x.split_at(t);
+                });
+            }
+            if ui.add_enabled(i + 1 < a.sections.len(), egui::Button::new("Merge next").small()).clicked() {
+                app.edit_analysis(|x| {
+                    x.merge_next(i);
+                });
+            }
+            if ui.add_enabled(a.sections.len() > 1, egui::Button::new("Delete").small()).clicked() {
+                app.edit_analysis(|x| {
+                    x.remove(i);
+                });
+                app.section_sel = None;
+            }
+        });
+    });
+}
+
+fn short(id: &str) -> &str {
+    match id {
+        "immersion" => "immersion",
+        "height_level" => "heights",
+        "surround_level" => "surrounds",
+        "ambience_height_share" => "ambience ↑",
+        "direct_elevation" => "elevation",
+        other => other,
+    }
+}
+
+fn fmt_secs(v: f64) -> String {
+    format!("{}:{:04.1}", (v / 60.0) as u64, v % 60.0)
+}
+
+/// The accent rules (§9.5): section and event accents, and with stems element accents.
 fn accent_list(ui: &mut Ui, app: &mut App) {
     ui.add_space(4.0);
     ui.label(RichText::new("Accent rules").small().strong());
     let on = app.params.b("accents");
     let live = app.stems_live();
+    let has_sections = app.analysis().is_some_and(|a| !a.sections.is_empty());
     for i in 0..app.edits.accents.len() {
         let a = app.edits.accents[i].clone();
-        let future = a.when.needs_sections();
+        let waiting = (a.when.needs_stems() && !live) || (a.when.needs_sections() && !has_sections);
+        let future = false;
         ui.horizontal(|ui| {
             let mut en = a.enabled;
             let mut amt = a.amount;
             let r = ui.add_enabled(!future, egui::Checkbox::new(&mut en, ""));
             let label = RichText::new(if a.name.is_empty() { &a.id } else { &a.name }).small();
-            let label = if future || !on || !live { label.color(theme::MUTED) } else { label };
+            let label = if waiting || !on { label.color(theme::MUTED) } else { label };
             ui.add_sized([128.0, 16.0], egui::Label::new(label).truncate()).on_hover_text(format!(
                 "when {} → {} to {} ({}, fade {:.2} s, release {:.2} s){}",
                 a.when.describe(),
@@ -312,12 +541,18 @@ fn accent_list(ui: &mut Ui, app: &mut App) {
                 if a.mode.is_empty() { "default mode" } else { &a.mode },
                 a.fade_s,
                 a.release_s,
-                if future { "\n\nNeeds the structure analysis (Phase 3)." } else if !live { "\n\nNeeds stems." } else { "" }
+                if a.when.needs_stems() && !live {
+                    "\n\nNeeds stems."
+                } else if a.when.needs_sections() && !has_sections {
+                    "\n\nNeeds the song's sections."
+                } else {
+                    ""
+                }
             ));
             let s = ui.add_enabled(!future, egui::Slider::new(&mut amt, 0.0..=1.0).show_value(false));
             ui.label(RichText::new(format!("{:.0}%", amt * 100.0)).small().monospace());
-            if future {
-                ui.label(RichText::new("P3").small().color(theme::MUTED));
+            if waiting {
+                ui.label(RichText::new(if a.when.needs_stems() { "stems" } else { "sections" }).small().color(theme::MUTED));
             }
             if r.changed() || s.changed() {
                 app.set_accent(i, en, amt);
@@ -491,8 +726,7 @@ pub fn export_panel(ui: &mut Ui, app: &mut App) {
             }
         }
     }
-    ui.add_enabled(false, egui::Checkbox::new(&mut false, "Real Atmos (AWS)"))
-        .on_disabled_hover_text("Phase 5 helper: 5.1.4 channel WAVs → S3 → MediaConvert EAC3_ATMOS (DESIGN §13.3). Recipe validated; app integration pending.");
+    atmos_row(ui, app);
     ui.separator();
     ui.horizontal(|ui| {
         ui.selectable_value(&mut app.settings.export_flac, true, "FLAC");
@@ -505,16 +739,15 @@ pub fn export_panel(ui: &mut Ui, app: &mut App) {
         }
     });
     ui.label(RichText::new("48 kHz project rate").small().color(theme::MUTED));
-    let dir = app
-        .settings
-        .export_dir
-        .clone()
-        .map(|d| d.display().to_string())
-        .unwrap_or_else(|| "next to the song /atmosify".into());
-    if ui.button("📁 Folder…").on_hover_text(dir.clone()).clicked()
-        && let Some(d) = rfd::FileDialog::new().pick_folder() {
-            app.settings.export_dir = Some(d);
-        }
+    let dir = crate::simple::tilde(&app.export_dir());
+    let tip = if app.settings.export_dir.is_some() {
+        "This project's own folder. Pick one to use the Atmosify folder instead."
+    } else {
+        "The Atmosify folder, shared with Simple mode; point the Player at it"
+    };
+    if ui.button("📁 Folder…").on_hover_text(tip).clicked() {
+        app.pick_folder();
+    }
     ui.label(RichText::new(dir).small().color(theme::MUTED));
     ui.add_space(6.0);
     match app.export_progress.clone() {
@@ -525,14 +758,52 @@ pub fn export_panel(ui: &mut Ui, app: &mut App) {
                 p.cancel();
             }
         }
+        None if app.waiting_for_stems() => {
+            ui.label(RichText::new("Waiting for the stems…").small().color(theme::ACCENT)).on_hover_text("The render starts as soon as the separation finishes");
+            if ui.button("Cancel").clicked() {
+                app.cancel_export();
+            }
+        }
         None => {
             if ui.add_enabled(app.track.is_some(), egui::Button::new(RichText::new("⏺ Render").strong()).min_size(egui::vec2(120.0, 28.0))).clicked() {
                 app.export();
             }
         }
     }
+    let mut play = None;
     for f in &app.exported {
-        ui.label(RichText::new(f.file_name().unwrap_or_default().to_string_lossy()).small()).on_hover_text(f.display().to_string());
+        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if f.extension().is_some_and(|e| e == "mp4") {
+            ui.horizontal(|ui| {
+                let can = app.bitstream.is_none();
+                if ui
+                    .add_enabled(can, egui::Button::new("▶ AVR").small())
+                    .on_hover_text("Bitstream this Dolby Atmos file to the AVR over HDMI (IEC 61937); the AVR decodes and renders it")
+                    .clicked()
+                {
+                    play = Some(f.clone());
+                }
+                ui.label(RichText::new(&name).small()).on_hover_text(f.display().to_string());
+            });
+        } else {
+            ui.label(RichText::new(name).small()).on_hover_text(f.display().to_string());
+        }
+    }
+    if let Some(f) = play {
+        app.bitstream(f);
+    }
+    let mut stop = false;
+    if let Some(b) = &app.bitstream {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Bitstreaming to the AVR").strong().color(theme::ACCENT)).on_hover_text(&b.info);
+        ui.label(RichText::new(b.path.file_name().unwrap_or_default().to_string_lossy()).small());
+        ui.horizontal(|ui| {
+            stop = ui.button("■ Stop").clicked();
+            ui.label(format!("{} / {}", fmt_time(b.position_s()), fmt_time(b.duration_s)));
+        });
+    }
+    if stop {
+        app.stop_bitstream();
     }
     if let Some(r) = &app.render {
         ui.separator();
@@ -644,9 +915,79 @@ pub fn transport(ui: &mut Ui, app: &mut App) {
     }
 }
 
+/// The real-Atmos target (DESIGN §13.3): enabled once `atmosify atmos setup` has run.
+fn atmos_row(ui: &mut Ui, app: &mut App) {
+    let id = "atmos";
+    let mut on = app.settings.export_targets.contains(id);
+    let enabled = app.atmos.is_some();
+    let r = ui.add_enabled(enabled, egui::Checkbox::new(&mut on, "Real Atmos (AWS)"));
+    let feed = app.room.atmos_layout().name;
+    let r = match &app.atmos {
+        Some(c) => r.on_hover_text(format!(
+            "Dolby Atmos (DD+JOC) by AWS MediaConvert: a {feed} feed (the room's Atmos layout) → s3://{} → \
+             EAC3_ATMOS {} kbit/s → `… [Atmos {feed}].mp4`. Lossy; billed per output minute to your AWS account. \
+             Play it with ▶ AVR.",
+            c.bucket, c.bitrate_kbps
+        )),
+        None => r.on_disabled_hover_text("One-time AWS setup first: run `atmosify atmos setup` in a terminal (DESIGN §13.3)"),
+    };
+    if r.changed() {
+        if on {
+            app.settings.export_targets.insert(id.to_string());
+        } else {
+            app.settings.export_targets.remove(id);
+        }
+    }
+    if !enabled {
+        ui.label(RichText::new("needs `atmosify atmos setup`").small().color(theme::MUTED));
+    } else if on && app.track.is_some() {
+        let usd = app.atmos_estimate().unwrap_or(0.0);
+        ui.label(RichText::new(format!("{feed} → MP4 · ≈ ${usd:.2}")).small().color(theme::MUTED));
+    }
+}
+
 // ── Dialogs, overlays ───────────────────────────────────────────────────────────
 
 pub fn dialogs(ctx: &egui::Context, app: &mut App) {
+    if app.dialogs.atmos_confirm {
+        let mut open = true;
+        let mut submit = false;
+        egui::Window::new("Real Atmos via AWS").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            let jobs = app.atmos_targets();
+            let usd = app.atmos_estimate().unwrap_or(0.0);
+            let bucket = app.atmos.as_ref().map(|c| c.bucket.clone()).unwrap_or_default();
+            ui.label(format!(
+                "{jobs} MediaConvert job{} · {} of audio · ≈ ${usd:.3}",
+                if jobs == 1 { "" } else { "s" },
+                fmt_time(app.duration_s())
+            ));
+            ui.label(RichText::new(format!(
+                "The {} feed is uploaded to your private bucket s3://{bucket}, encoded by Dolby's licensed encoder in \
+                 AWS MediaConvert and downloaded as an .mp4; the job files are then deleted. Billed per output minute \
+                 to your AWS account (the estimate is an upper bound; the bill is authoritative).",
+                app.room.atmos_layout().name
+            ))
+            .small()
+            .color(theme::MUTED));
+            ui.label(
+                RichText::new(
+                    "⚠ The AVR plays Dolby streams at their dialnorm, so this file sounds much quieter than the live PCM \
+                     render. Turn up gradually, and back down before switching to PCM.",
+                )
+                .small()
+                .color(theme::WARN),
+            );
+            ui.checkbox(&mut app.settings.atmos_skip_confirm, "Don't ask again (the estimate stays on the Atmosify button)");
+            ui.horizontal(|ui| {
+                submit = ui.add_enabled(app.track.is_some(), egui::Button::new(RichText::new("Submit").strong())).clicked();
+            });
+        });
+        if submit {
+            app.submit_export();
+            open = false;
+        }
+        app.dialogs.atmos_confirm = open;
+    }
     if app.dialogs.snapshot {
         let mut open = true;
         let mut save = false;

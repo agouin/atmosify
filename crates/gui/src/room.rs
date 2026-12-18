@@ -140,19 +140,22 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         };
         let mut objs: Vec<&atmosify_core::AudioObject> = r.scene.objects.iter().collect();
         objs.sort_by_key(|o| rank(o.role));
+        // Positions and gains at the playhead: the Director, motion and accents move objects.
+        let now = (app.position_s() * app.rate() as f64) as u64;
         let mut hits: Vec<(Pos2, String)> = vec![];
         for o in objs {
             if !o.group.is_empty() && !groups.contains(&o.group) {
                 groups.push(o.group.clone());
             }
-            if o.fx.lfe_only || (o.role == Role::Air && o.first_pos().z < 0.05) {
+            let at = o.pos_at(now);
+            if o.fx.lfe_only || (o.role == Role::Air && at.z < 0.05) {
                 continue;
             }
-            let g = o.first_gain_db();
+            let g = o.gain_db_at(now);
             if g < -40.0 {
                 continue;
             }
-            let pos = fan(o.first_pos(), project(o.first_pos(), room, side));
+            let pos = fan(at, project(at, room, side));
             let rad = (3.0 + (g + 40.0) / 40.0 * 4.0).clamp(2.0, 7.0);
             let base = if by_group { theme::group_color(&o.group) } else { theme::role_color(o.role) };
             let selected = app.layer_sel.as_deref() == Some(o.group.as_str());

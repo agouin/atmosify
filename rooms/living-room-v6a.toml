@@ -14,6 +14,11 @@ Front heights only light up from an Atmos bitstream (AWS MediaConvert, §13.3)."
 # crossover_hz = 80
 height_hpf_hz = 110
 
+# Real-Atmos exports (`atmos` target): render what the V6A lights from a bitstream, the front
+# heights. A 5.1.4 feed would put overhead-rear content on Ltr/Rtr, which the V6A folds onto the
+# front heights (S7), blurring front against back. Switch to "5.1.4" with the RX-A6A.
+atmos_layout = "5.1.2-fh"
+
 [live]
 device = "auto"          # or e.g. "hw:1,7"
 monitor_name = "S90H"    # the V6A passes the TV's EDID name through

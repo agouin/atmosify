@@ -1,8 +1,8 @@
 # Built-in accent rules (DESIGN §9.5). Active when the *Accents* knob is on; amounts scale with
 # Immersion. `mode` empty = the *Default accent mode* knob (copy / move).
 #
-# Element accents (Phase 2) fire on stem activity and drum events. Section accents need the
-# structure analysis (Phase 3) and stay inert until it lands.
+# Element accents (Phase 2) fire on stem activity and drum events. Section accents (Phase 3) hold
+# for the sections with those labels; their fade lands on the section's first downbeat.
 
 [[accent]]
 id = "instrumental-bloom"
@@ -28,6 +28,8 @@ release_s = 1.2
 [[accent]]
 id = "vocal-entry-air"
 name = "Vocal entry: reverb up"
+# Off by default since v0.11: it raises reverb, which the first in-room listen didn't want.
+enabled = false
 when = { stem = "vocals", active = true, min_s = 2.0 }
 layer = "vocals.amb"
 to = "overhead"
@@ -36,13 +38,27 @@ amount = 0.3
 fade_s = 0.8
 release_s = 1.5
 
+# v0.12: `move`, not `copy`: the vocal's own reverb goes up to the front heights in the chorus
+# instead of an extra copy being added (the first in-room listen didn't want added reverb).
 [[accent]]
 id = "chorus-lift"
 name = "Chorus lift"
 when = { section = ["chorus"] }
 layer = "vocals.amb"
 to = "front_heights"
-mode = "copy"
+mode = "move"
 amount = 0.7
 fade_s = 1.0
+release_s = 1.0
+
+# Drops: the cymbals go overhead for the whole drop (moved, so nothing is added).
+[[accent]]
+id = "drop-lift"
+name = "Drop: cymbals overhead"
+when = { section = ["drop"] }
+layer = "drums.cym"
+to = "overhead"
+mode = "move"
+amount = 0.6
+fade_s = 0.02
 release_s = 1.0

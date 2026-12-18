@@ -2,8 +2,8 @@
 //!
 //! - **Element accents** (Phase 2) fire on what the stems do: a stem going quiet or active, or a
 //!   drum event such as a cymbal crash.
-//! - **Section accents** (`when = { section = [...] }`) need the structure analysis (Phase 3):
-//!   they are stored and shown, and inert until then.
+//! - **Section accents** (Phase 3, `when = { section = [...] }`) hold for the sections with those
+//!   labels; **event accents** also fire on the analysis events (`drop`, `hit`, `stop`, …).
 //!
 //! The built-in set is `presets/accents.toml`; a project can carry its own list.
 
@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct When {
-    /// Section labels (Phase 3).
+    /// Section label ids (`chorus`, `drop`, …).
     pub section: Option<Vec<String>>,
-    /// An event kind, e.g. "crash".
+    /// An event kind: `crash` (drum stem), or an analysis event (`drop`, `hit`, `stop`, `vocal`, …).
     pub event: Option<String>,
     /// A stem whose activity triggers the accent…
     pub stem: Option<String>,
@@ -40,9 +40,19 @@ impl When {
         "always".into()
     }
 
-    /// Needs the Phase-3 structure analysis.
+    /// Needs the structure analysis (sections).
     pub fn needs_sections(&self) -> bool {
         self.section.is_some()
+    }
+
+    /// Needs neural stems (stem activity, or the drum stem's crashes).
+    pub fn needs_stems(&self) -> bool {
+        self.stem.is_some() || self.event.as_deref() == Some("crash")
+    }
+
+    /// Does a section with this label id trigger it?
+    pub fn matches_section(&self, label_id: &str) -> bool {
+        self.section.as_ref().is_some_and(|v| v.iter().any(|l| crate::analysis::SectionLabel::parse(l).id() == label_id))
     }
 }
 

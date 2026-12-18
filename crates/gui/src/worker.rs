@@ -3,8 +3,10 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use atmosify_core::{EngineKind, Layout, ParamValues, RoomProfile, Scene};
+use atmosify_engine::bitstream::{self, StreamInfo};
 use atmosify_engine::export::{self, ExportOptions};
 use atmosify_engine::playback::PlayBuf;
 use atmosify_engine::separate::{Device, SepPlan};
@@ -36,6 +38,8 @@ pub enum Msg {
     Rendered { seq: u64, result: Result<RenderDone, String> },
     Separated { seq: u64, result: Result<Arc<StemData>, String> },
     Exported(Result<Vec<PathBuf>, String>),
+    /// A bitstream (Atmos .mp4 → AVR) ended or failed.
+    Bitstreamed(Result<(), String>),
 }
 
 pub struct Worker {
@@ -91,6 +95,22 @@ impl Worker {
         std::thread::spawn(move || {
             let result = track.separate(&plan, device, &progress).map_err(err_text);
             let _ = tx.send(Msg::Separated { seq, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// IEC 61937 passthrough of an AC-3 / E-AC-3 (Atmos) / TrueHD file; `pos_ms` follows playback.
+    pub fn bitstream(&self, info: StreamInfo, path: PathBuf, stop: Arc<AtomicBool>, evicted: Arc<AtomicBool>, pos_ms: Arc<AtomicU64>) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            use atmosify_engine::handoff;
+            // If the Player holds the HDMI output, ask it to let go and retry for a moment; while
+            // this plays, let go when the Player asks.
+            handoff::watch(stop.clone(), evicted);
+            let result = handoff::open_with_handoff(|| bitstream::play(&info, &path, 0.0, &stop, |t| pos_ms.store((t * 1000.0) as u64, Ordering::Relaxed)))
+                .map_err(err_text);
+            stop.store(true, Ordering::Relaxed);
+            let _ = tx.send(Msg::Bitstreamed(result));
             ctx.request_repaint();
         });
     }

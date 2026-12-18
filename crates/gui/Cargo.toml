@@ -1,6 +1,6 @@
 [package]
 name = "atmosify-gui"
-description = "The Atmosify desktop GUI (Advanced mode)"
+description = "The Atmosify desktop GUI (Simple and Advanced modes) and the Atmosify Player"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,10 @@ publish.workspace = true
 [[bin]]
 name = "atmosify-gui"
 path = "src/main.rs"
+
+[[bin]]
+name = "atmosify-player"
+path = "src/player/main.rs"
 
 [dependencies]
 atmosify-core.workspace = true

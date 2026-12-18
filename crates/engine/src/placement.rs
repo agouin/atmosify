@@ -14,12 +14,13 @@
 //!   Mirror of the instruments only, and element accents (stem activity, cymbal crashes).
 //! - Per-layer overrides (gain, mute/solo, filters, delay, decorrelation, size; with stems also
 //!   position/width and anchor) apply to object groups.
-//!
-//! Director, motion and section accents are Phase 3 and inert.
+//! - **Sections (Phase 3)**: the Director (`director`) builds the static scene once per section
+//!   state and merges them into automation with tempo-synced motion; section and event accents
+//!   ride on top, for the stem and the DSP-only layer sets alike.
 
 use std::collections::BTreeMap;
 
-use atmosify_core::analysis::Event;
+use atmosify_core::analysis::{Analysis, Event};
 use atmosify_core::geom::{azimuth_to_xy, db_to_lin, lin_to_db};
 use atmosify_core::{Accent, AudioObject, EngineKind, Layout, ObjectBlock, ObjectFx, Overrides, ParamValues, Role, Scene, Vec3};
 
@@ -43,6 +44,8 @@ pub struct SceneCtx<'a> {
     pub cues: Option<&'a Cues>,
     pub overrides: &'a Overrides,
     pub accents: &'a [Accent],
+    /// The song's structure (sections, beats, events) for the Director and section accents.
+    pub analysis: Option<&'a Analysis>,
 }
 
 static NO_OVERRIDES: std::sync::LazyLock<Overrides> = std::sync::LazyLock::new(Overrides::default);
@@ -50,7 +53,7 @@ static NO_OVERRIDES: std::sync::LazyLock<Overrides> = std::sync::LazyLock::new(O
 impl<'a> SceneCtx<'a> {
     /// A context for the DSP-only layer set, with no overrides or accents.
     pub fn new(layout: &'a Layout, rate: u32, len: u64) -> SceneCtx<'a> {
-        SceneCtx { layout, rate, len, stems: None, cues: None, overrides: &NO_OVERRIDES, accents: &[] }
+        SceneCtx { layout, rate, len, stems: None, cues: None, overrides: &NO_OVERRIDES, accents: &[], analysis: None }
     }
 }
 
@@ -124,6 +127,23 @@ impl Builder {
     }
 }
 
+/// Warped azimuths past the side walls (±90°) are compressed into the rear corners (±135°):
+/// ±170° → ±135°, and nothing crosses ±180°. Without this, a full warp puts hard-left and
+/// hard-right content side by side behind the listener (left-right order lost, both played by
+/// both surrounds). Azimuths within ±90° are unchanged.
+pub fn wrap_az(theta: f32) -> f32 {
+    let a = theta.abs();
+    let a = if a <= 90.0 { a } else { (90.0 + (a - 90.0) * 45.0 / 80.0).min(135.0) };
+    a.copysign(theta)
+}
+
+/// Positions of a slice's L/R channels, `half` degrees either side of `theta`, after the wrap.
+fn slice_pair(theta: f32, half: f32) -> (Vec3, Vec3) {
+    let (xl, yl) = azimuth_to_xy(wrap_az(theta - half));
+    let (xr, yr) = azimuth_to_xy(wrap_az(theta + half));
+    (Vec3::new(xl, yl, 0.0), Vec3::new(xr, yr, 0.0))
+}
+
 fn gdb(lin: f32) -> f32 {
     if lin <= 1e-6 { -240.0 } else { lin_to_db(lin) }
 }
@@ -133,19 +153,21 @@ fn dist(a: Vec3, b: Vec3) -> f32 {
 }
 
 pub fn build_scene(ctx: &SceneCtx, p: &ParamValues, engine: EngineKind) -> Scene {
-    let mut objects = match engine {
-        EngineKind::Parametric => match ctx.stems {
-            Some(info) if p.b("use_stems") => {
-                let mut o = parametric_stems(ctx, p, info);
-                if p.b("accents") {
-                    accents(ctx, p, &mut o);
-                }
-                o
-            }
-            _ => parametric(ctx, p),
-        },
-        EngineKind::ClassicMatrix => classic_matrix(ctx, p),
+    let stems = ctx.stems.filter(|_| p.b("use_stems"));
+    let base = |q: &ParamValues| -> Vec<AudioObject> {
+        match (engine, stems) {
+            (EngineKind::ClassicMatrix, _) => classic_matrix(ctx, q),
+            (EngineKind::Parametric, Some(info)) => parametric_stems(ctx, q, info),
+            (EngineKind::Parametric, None) => parametric(ctx, q),
+        }
     };
+    let mut objects = match (engine, crate::director::plan(ctx, p)) {
+        (EngineKind::Parametric, Some(plan)) => crate::director::direct(ctx, p, &plan, &base),
+        _ => base(p),
+    };
+    if engine == EngineKind::Parametric && p.b("accents") {
+        accents(ctx, p, stems.is_some(), &mut objects);
+    }
     apply_overrides(ctx.overrides, &mut objects);
     Scene { rate: ctx.rate, len: ctx.len, objects }
 }
@@ -191,11 +213,7 @@ fn parametric(ctx: &SceneCtx, p: &ParamValues) -> Vec<AudioObject> {
         let pk = slice_center(k);
         let theta = pk * span;
         let half = spacing * 0.25; // each slice keeps a little width
-        let (mut tl, mut tr) = {
-            let (xl, yl) = azimuth_to_xy(theta - half);
-            let (xr, yr) = azimuth_to_xy(theta + half);
-            (Vec3::new(xl, yl, 0.0), Vec3::new(xr, yr, 0.0))
-        };
+        let (mut tl, mut tr) = slice_pair(theta, half);
         if pk.abs() < 1e-3 {
             let x = center_x(&center);
             tl = Vec3::new(-x, 1.0, 0.0);
@@ -310,6 +328,8 @@ fn spill_gains(a: f32, d: f32) -> (f32, f32) {
 
 /// Per-stem behaviour derived from the knobs.
 struct StemPlace {
+    /// Stem spread zone: the drums keep to the front stage, other instruments to the sides/rear.
+    zone: Zone,
     pinned: bool,
     center_pinned: bool,
     discrete: bool,
@@ -319,10 +339,24 @@ struct StemPlace {
     deess: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    /// Wraps like the DSP-only stage (vocals, bass, or Stem spread 0).
+    Shared,
+    Front,
+    Around,
+}
+
 fn stem_place(name: &str, p: &ParamValues, center: &str) -> StemPlace {
     let share = p.f("ambience_height_share");
     let vocal = name == "vocals";
     StemPlace {
+        zone: match name {
+            _ if p.f("stem_spread") <= 0.0 => Zone::Shared,
+            "drums" => Zone::Front,
+            n if is_instrument(n) => Zone::Around,
+            _ => Zone::Shared,
+        },
         pinned: (vocal && p.b("pin_vocals")) || (name == "bass" && p.b("pin_bass")),
         center_pinned: name == "drums" && (p.b("pin_kick") || p.b("pin_snare")),
         discrete: vocal && center == "Discrete",
@@ -343,6 +377,7 @@ fn parametric_stems(ctx: &SceneCtx, p: &ParamValues, info: &StemsInfo) -> Vec<Au
     let center = p.choice("center");
     let elev = p.f("direct_elevation");
     let hgt = level(p.f("height_level"));
+    let spread = p.f("stem_spread").clamp(0.0, 1.0);
     let mut b = Builder::new();
     let mut seed = 100u32;
 
@@ -362,7 +397,14 @@ fn parametric_stems(ctx: &SceneCtx, p: &ParamValues, info: &StemsInfo) -> Vec<Au
         }
 
         let k_n = spec.slices;
-        let span = half_w + warp * (170.0 - half_w);
+        let full = half_w + warp * (170.0 - half_w);
+        // Stem spread: the front zone narrows toward the front stage; the around zone starts
+        // past it, so the two never share a direction.
+        let (inner, span) = match sp.zone {
+            Zone::Shared => (0.0, full),
+            Zone::Front => (0.0, full + (half_w - full) * spread),
+            Zone::Around => (half_w * spread, full.max(135.0 * spread)),
+        };
         for k in 0..k_n {
             let pk = slice_center_of(k, k_n);
             let is_center = pk.abs() < 1e-3;
@@ -380,19 +422,20 @@ fn parametric_stems(ctx: &SceneCtx, p: &ParamValues, info: &StemsInfo) -> Vec<Au
                 (Vec3::new(-x, 1.0, 0.0), Vec3::new(x, 1.0, 0.0))
             } else {
                 // Pinned slices keep their stereo position; others warp and widen.
-                let s = if pinned { 30.0 } else { span };
-                let theta = pk * s;
-                let half = s * 2.0 / (k_n - 1).max(1) as f32 * 0.25;
-                let (xl, yl) = azimuth_to_xy(theta - half);
-                let (xr, yr) = azimuth_to_xy(theta + half);
-                (Vec3::new(xl, yl, 0.0), Vec3::new(xr, yr, 0.0))
+                let (a0, s) = if pinned { (0.0, 30.0) } else { (inner, span) };
+                let theta = pk.signum() * (a0 + pk.abs() * (s - a0));
+                let half = (s - a0) * 2.0 / (k_n - 1).max(1) as f32 * 0.25;
+                slice_pair(theta, half)
             };
             let cover = heights.cover((tl.y + tr.y) / 2.0);
             if !pinned
                 && pos_override.is_none()
                 && let Some((_, hz)) = cover
             {
-                tl.z = (elev * 2.0).min(1.0) * hz;
+                // Around-zone centre content goes up toward the front heights, out of the way of
+                // the vocal and the kit in C.
+                let e = if is_center && sp.zone == Zone::Around { elev.max(0.5 * spread) } else { elev };
+                tl.z = (e * 2.0).min(1.0) * hz;
                 tr.z = tl.z;
             }
             let (pl, pr) = (id_l.lerp(tl, m), id_r.lerp(tr, m));
@@ -453,10 +496,22 @@ fn title(stem: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-/// Time windows `[t0, t1)` (seconds) in which an accent's trigger holds.
-fn windows(when: &atmosify_core::accents::When, cues: &Cues, dur_s: f64) -> Vec<(f64, f64)> {
+/// Time windows `[t0, t1)` (seconds) in which an accent's trigger holds. Section windows open
+/// `fade` early and close `release` early, so the accent lands on the section's first downbeat
+/// and is gone by the next one.
+fn windows(when: &atmosify_core::accents::When, cues: &Cues, analysis: Option<&Analysis>, dur_s: f64, fade: f64, release: f64) -> Vec<(f64, f64)> {
     if when.needs_sections() {
-        return vec![]; // Phase 3
+        let Some(a) = analysis else { return vec![] };
+        let mut out: Vec<(f64, f64)> = vec![];
+        for s in a.sections.iter().filter(|s| when.matches_section(s.label.id())) {
+            let t0 = (s.start_s - fade).max(0.0);
+            let t1 = if s.end_s - release > s.start_s { s.end_s - release } else { s.end_s };
+            match out.last_mut() {
+                Some(last) if t0 <= last.1 + release + 1e-6 => last.1 = t1,
+                _ => out.push((t0, t1)),
+            }
+        }
+        return out;
     }
     if let Some(kind) = &when.event {
         return cues.events.iter().filter(|e| &e.kind == kind).map(|e| (e.time_s, (e.time_s + 0.05).min(dur_s))).collect();
@@ -489,9 +544,57 @@ fn windows(when: &atmosify_core::accents::When, cues: &Cues, dur_s: f64) -> Vec<
     out
 }
 
-/// Element accents (§9.5): for each enabled rule, copies (or moves) of the matching layer's
-/// objects ride gain automation over the trigger windows.
-fn accents(ctx: &SceneCtx, p: &ParamValues, objects: &mut Vec<AudioObject>) {
+/// Split `blocks` at sample `t` (a block starting there keeps the rest). Inside a glide, the
+/// first part ends where the glide would be at `t`.
+fn split_at(blocks: &mut Vec<ObjectBlock>, t: u64) {
+    let i = blocks.partition_point(|b| b.start <= t).saturating_sub(1);
+    let Some(b) = blocks.get(i).cloned() else { return };
+    if b.start >= t || t >= b.start.saturating_add(b.dur) {
+        return;
+    }
+    let mut second = b.clone();
+    second.start = t;
+    second.dur = if b.dur == u64::MAX { u64::MAX } else { b.start + b.dur - t };
+    second.interp = 0;
+    if i > 0 && b.interp > 0 && t < b.start + b.interp {
+        let u = (t - b.start) as f32 / b.interp as f32;
+        let (ppos, pdb) = (blocks[i - 1].pos, blocks[i - 1].gain_db);
+        let first = &mut blocks[i];
+        first.pos = ppos.lerp(b.pos, u);
+        let (a, z) = (db_to_lin(pdb), db_to_lin(b.gain_db));
+        first.gain_db = gdb(a + (z - a) * u);
+        first.interp = t - b.start;
+        second.interp = b.start + b.interp - t;
+    }
+    blocks[i].dur = t - b.start;
+    blocks.insert(i + 1, second);
+}
+
+/// Add `db` to the gain over sample windows, gliding in over `fade` and out over `release`.
+fn duck(blocks: &[ObjectBlock], wins: &[(u64, u64)], db: f32, fade: u64, release: u64) -> Vec<ObjectBlock> {
+    let mut out = blocks.to_vec();
+    for &(s0, s1) in wins {
+        split_at(&mut out, s0);
+        split_at(&mut out, s1);
+        for b in out.iter_mut().filter(|b| b.start >= s0 && b.start < s1 && b.gain_db > -120.0) {
+            b.gain_db += db;
+        }
+        for b in out.iter_mut() {
+            let cap = if b.dur == u64::MAX { u64::MAX } else { b.dur };
+            if b.start == s0 {
+                b.interp = b.interp.max(fade).min(cap);
+            } else if b.start == s1 {
+                b.interp = b.interp.max(release).min(cap);
+            }
+        }
+    }
+    out
+}
+
+/// Accents (§9.5): for each enabled rule, copies (or moves) of the matching layer's objects
+/// ride gain automation over the trigger windows. With the DSP-only layers, `X.amb` maps to the
+/// ambience, `X.cym`/`X.air` to the air band and `X.direct` to the direct slices.
+fn accents(ctx: &SceneCtx, p: &ParamValues, stems: bool, objects: &mut Vec<AudioObject>) {
     let Some(cues) = ctx.cues else { return };
     let m = p.f("immersion").clamp(0.0, 1.0);
     if m <= 0.0 {
@@ -504,29 +607,52 @@ fn accents(ctx: &SceneCtx, p: &ParamValues, objects: &mut Vec<AudioObject>) {
     let hgt = level(p.f("height_level"));
     let mut extra = vec![];
     for acc in ctx.accents.iter().filter(|a| a.enabled) {
-        let wins = windows(&acc.when, cues, dur_s);
+        let wins = windows(&acc.when, cues, ctx.analysis, dur_s, acc.fade_s as f64, acc.release_s as f64);
         if wins.is_empty() {
             continue;
         }
         let (stem, part) = acc.layer.split_once('.').unwrap_or((acc.layer.as_str(), "direct"));
-        let prefix = match part {
-            "cym" | "air" => format!("{stem}.air"),
-            "pads" => format!("{stem}.p"),
-            "direct" => format!("{stem}.d"),
-            other => format!("{stem}.{other}"),
+        let prefix = if stems {
+            match part {
+                "cym" | "air" => format!("{stem}.air"),
+                "pads" => format!("{stem}.p"),
+                "direct" => format!("{stem}.d"),
+                other => format!("{stem}.{other}"),
+            }
+        } else {
+            match part {
+                "amb" => "amb".to_string(),
+                "cym" | "air" => "air".to_string(),
+                "direct" => "d".to_string(),
+                _ => continue,
+            }
         };
         let mode = if acc.mode.is_empty() { default_mode.as_str() } else { acc.mode.as_str() };
         let amount = (acc.amount * m).clamp(0.0, 1.0);
-        // Sources: the layer's objects at their home (ear-level, not lifted or anchored copies).
+        let sw: Vec<(u64, u64)> = wins
+            .iter()
+            .map(|&(t0, t1)| (((t0 * rate) as u64).min(ctx.len), ((t1 * rate) as u64).min(ctx.len)))
+            .filter(|(a, b)| b > a)
+            .collect();
+        if sw.is_empty() {
+            continue;
+        }
+        let (fade, release) = ((acc.fade_s as f64 * rate) as u64, (acc.release_s as f64 * rate) as u64);
+        // Sources: the layer's objects at home (not lifted, anchored, sent or accent copies).
         let sources: Vec<usize> = (0..objects.len())
             .filter(|&i| {
                 let o = &objects[i];
-                o.source.layer.starts_with(&prefix) && o.first_pos().z < 0.05 && !o.name.ends_with('⚓') && !o.name.contains("→ S")
+                o.role != Role::Mirror
+                    && o.source.layer.starts_with(&prefix)
+                    && !o.name.ends_with('⚓')
+                    && !o.name.contains('↑')
+                    && !o.name.contains("→ S")
+                    && !o.name.contains('✦')
             })
             .collect();
         for i in sources {
             let src = objects[i].clone();
-            let pos = src.first_pos();
+            let pos = src.pos_at(sw[0].0);
             let target = match acc.to.as_str() {
                 "front_heights" => heights.front(),
                 "overhead" => heights.overhead(),
@@ -534,42 +660,33 @@ fn accents(ctx: &SceneCtx, p: &ParamValues, objects: &mut Vec<AudioObject>) {
                 _ => heights.cover(pos.y).or(heights.overhead()),
             };
             let Some((ty, tz)) = target else { continue };
-            let base_db = src.first_gain_db();
             let to = Vec3::new(if acc.to == "surrounds" { pos.x.signum() } else { pos.x }, ty, tz);
-            let blocks = |on_db: f32, off_db: f32| -> Vec<ObjectBlock> {
-                let mut v = vec![ObjectBlock { start: 0, dur: u64::MAX, pos: to, size: 0.0, gain_db: off_db, interp: 0 }];
-                let mut cursor = 0u64;
-                for &(t0, t1) in &wins {
-                    let (s0, s1) = ((t0 * rate) as u64, (t1 * rate) as u64);
-                    if s0 < cursor || s1 <= s0 {
-                        continue;
-                    }
-                    let fade = ((acc.fade_s as f64 * rate) as u64).min(s1 - s0);
-                    v.last_mut().unwrap().dur = s0 - v.last().unwrap().start;
-                    v.push(ObjectBlock { start: s0, dur: s1 - s0, pos: to, size: 0.0, gain_db: on_db, interp: fade });
-                    v.push(ObjectBlock { start: s1, dur: u64::MAX, pos: to, size: 0.0, gain_db: off_db, interp: (acc.release_s as f64 * rate) as u64 });
-                    cursor = s1;
+            let mut v = vec![ObjectBlock { start: 0, dur: u64::MAX, pos: to, size: 0.0, gain_db: -240.0, interp: 0 }];
+            let mut cursor = 0u64;
+            for &(s0, s1) in &sw {
+                if s0 < cursor {
+                    continue;
                 }
-                // Releases can't outlast their block.
-                for b in v.iter_mut() {
-                    if b.dur != u64::MAX {
-                        b.interp = b.interp.min(b.dur);
-                    }
+                let base_db = src.gain_db_at(s0.max(1) + fade.min(s1 - s0));
+                let on_db = if base_db <= -120.0 { -240.0 } else { base_db + gdb(amount.sqrt() * hgt) };
+                v.last_mut().unwrap().dur = s0 - v.last().unwrap().start;
+                v.push(ObjectBlock { start: s0, dur: s1 - s0, pos: to, size: 0.0, gain_db: on_db, interp: fade.min(s1 - s0) });
+                v.push(ObjectBlock { start: s1, dur: u64::MAX, pos: to, size: 0.0, gain_db: -240.0, interp: release });
+                cursor = s1;
+            }
+            for b in v.iter_mut() {
+                if b.dur != u64::MAX {
+                    b.interp = b.interp.min(b.dur);
                 }
-                v
-            };
+            }
             let mut copy = src.clone();
             copy.name = format!("{} ✦ {}", src.name, acc.name);
             copy.link = None;
-            copy.blocks = blocks(base_db + gdb(amount.sqrt() * hgt), -240.0);
+            copy.blocks = v;
             extra.push(copy);
             if mode == "move" {
                 let home = &mut objects[i];
-                let mut bl = blocks(base_db + gdb((1.0 - amount).sqrt()), base_db);
-                for b in bl.iter_mut() {
-                    b.pos = pos;
-                }
-                home.blocks = bl;
+                home.blocks = duck(&home.blocks, &sw, gdb((1.0 - amount).sqrt()), fade, release);
             }
         }
     }
@@ -693,6 +810,59 @@ mod tests {
         assert!(scene.objects.iter().any(|o| o.group == "vocals" && o.role == Role::Ambience && o.first_pos().z > 0.3 && o.fx.deess > 0.0));
         // Cymbals lifted on a layout with front heights.
         assert!(scene.objects.iter().any(|o| o.group == "drums" && o.role == Role::Air && o.first_pos().z > 0.3));
+    }
+
+    #[test]
+    fn full_warp_keeps_left_and_right_apart() {
+        assert_eq!(wrap_az(60.0), 60.0);
+        assert_eq!(wrap_az(-170.0), -135.0);
+        assert_eq!(wrap_az(212.0), 135.0);
+        let layout = Layout::builtin("5.1.4").unwrap();
+        let info = preview_stems(&["drums", "bass", "other", "vocals"]);
+        let mut ctx = SceneCtx::new(&layout, 48_000, 48_000);
+        ctx.stems = Some(&info);
+        let mut p = PresetLibrary::builtin().balanced().resolve();
+        for (k, v) in [("immersion", 1.0), ("azimuth_warp", 1.0), ("stem_anchor", 0.0)] {
+            p.set(k, atmosify_core::Value::Num(v));
+        }
+        let scene = build_scene(&ctx, &p, EngineKind::Parametric);
+        // Every channel of a left (right) slice stays on the left (right): nothing crosses behind.
+        let outer = |o: &&AudioObject| match o.group.as_str() {
+            "drums" => o.name.contains(" d0 ") || o.name.contains(" d2 "),
+            "other" => o.name.contains(" d0 ") || o.name.contains(" d4 "),
+            _ => false,
+        };
+        for o in scene.objects.iter().filter(|o| o.role == Role::Direct).filter(outer) {
+            let left = o.name.contains(" d0 ");
+            let x = o.first_pos().x;
+            assert!(if left { x < -0.5 } else { x > 0.5 }, "{} at x = {x}", o.name);
+        }
+    }
+
+    #[test]
+    fn stem_spread_puts_drums_in_front_and_instruments_around() {
+        let layout = Layout::builtin("5.1.4").unwrap();
+        let info = preview_stems(&["drums", "bass", "other", "vocals"]);
+        let mut ctx = SceneCtx::new(&layout, 48_000, 48_000);
+        ctx.stems = Some(&info);
+        let p = PresetLibrary::builtin().get("max-wow").unwrap().resolve();
+        assert_eq!(p.f("stem_spread"), 1.0);
+        let scene = build_scene(&ctx, &p, EngineKind::Parametric);
+        let direct = |g: &'static str| scene.objects.iter().filter(move |o| o.group == g && o.role == Role::Direct && o.first_gain_db() > -100.0);
+        // Drums: a front kit (nothing behind the listener).
+        assert!(direct("drums").all(|o| o.first_pos().y > 0.0), "drums behind");
+        // Other: off-centre slices at the sides/rear, the centre slice up at the heights.
+        for o in direct("other") {
+            let pos = o.first_pos();
+            if o.name.contains(" d2 ") {
+                assert!(pos.z > 0.9, "{} at {pos:?}", o.name);
+            } else {
+                assert!(pos.y < 0.1, "{} at {pos:?}", o.name);
+            }
+        }
+        // No reverb boost, no Mirror, no anchor spill.
+        assert!(!scene.objects.iter().any(|o| o.role == Role::Mirror || o.name.ends_with('⚓')));
+        assert_eq!(p.f("ambience"), 1.0);
     }
 
     #[test]

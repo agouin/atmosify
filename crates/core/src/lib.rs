@@ -5,6 +5,7 @@
 
 pub mod accents;
 pub mod analysis;
+pub mod director;
 pub mod geom;
 pub mod layout;
 pub mod overrides;
@@ -17,6 +18,8 @@ pub mod scene;
 pub use geom::Vec3;
 pub use layout::{Layout, Speaker};
 pub use accents::Accent;
+pub use analysis::{Analysis, Section, SectionLabel};
+pub use director::{DirectorRules, MotionKind};
 pub use overrides::{LayerOverride, Overrides};
 pub use params::{CURRENT_PHASE, Group, Kind, ParamDef, ParamSchema, ParamValues, Unit, Value};
 pub use presets::{CharacterAnchors, EngineKind, Preset, PresetLibrary};

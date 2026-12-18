@@ -60,6 +60,10 @@ pub struct RoomProfile {
     pub height_hpf_hz: f32,
     #[serde(default)]
     pub live: LiveOutput,
+    /// The layout a real-Atmos export (`atmos` target, DESIGN §13.3) is rendered to: the
+    /// speakers the AVR actually lights from a bitstream. Default `5.1.4`.
+    #[serde(default)]
+    pub atmos_layout: Option<String>,
     #[serde(default)]
     pub speakers: Vec<RoomSpeaker>,
 }
@@ -93,6 +97,7 @@ impl RoomProfile {
             crossover_hz: None,
             height_hpf_hz: default_height_hpf(),
             live: LiveOutput::default(),
+            atmos_layout: None,
             speakers: vec![],
         }
     }
@@ -120,6 +125,11 @@ impl RoomProfile {
         out
     }
 
+    /// The real-Atmos feed layout (unresolved; rendering resolves it against the room).
+    pub fn atmos_layout(&self) -> Layout {
+        self.atmos_layout.as_deref().and_then(Layout::builtin).unwrap_or_else(|| Layout::builtin("5.1.4").unwrap())
+    }
+
     pub fn live_layout(&self) -> Layout {
         let l = Layout::builtin(&self.live.layout).unwrap_or_else(|| Layout::builtin("5.1.2-rh").unwrap());
         self.resolve(&l)
@@ -143,5 +153,8 @@ mod tests {
         let lrh = &l.speakers[l.index_of("Lrh").unwrap()];
         assert!(lrh.hpf_hz.is_some());
         assert!(lrh.pos.y < -0.9);
+        // Atmos bitstreams light the front heights on the V6A.
+        assert_eq!(r.atmos_layout().id, "5.1.2-fh");
+        assert_eq!(RoomProfile::nominal().atmos_layout().id, "5.1.4");
     }
 }

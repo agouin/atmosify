@@ -75,7 +75,7 @@ accent_mode = "copy"
 [[preset]]
 id = "dome"
 name = "Dome"
-description = "Diffuse overhead field, pads and vocal reverb overhead, slow drift (drift: Phase 3)."
+description = "Diffuse overhead field, pads and vocal reverb overhead, slow drift in intros, breakdowns and outros."
 [preset.values]
 ambience_height_share = 0.8
 direct_elevation = 0.3
@@ -89,7 +89,7 @@ motion = 0.15
 [[preset]]
 id = "director"
 name = "Director"
-description = "Section-aware dynamics on top of Balanced (needs the structure analysis)."
+description = "Section-aware dynamics on top of Balanced: Director at 100 % (chorus up, verse intimate, drops hit), motion as Balanced."
 [preset.values]
 director_depth = 1.0
 

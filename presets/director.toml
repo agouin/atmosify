@@ -1,0 +1,73 @@
+# The Director (DESIGN §9.5): per-section knob deltas, scaled by *Director depth* (0 = a static
+# mix). Keyed by section label. Embedded at build time; the timeline editor can override any of
+# these per section.
+#
+# - `delta`: knob id → value added at 100 % depth (dB for levels, fractions for percent knobs).
+#   `immersion` is scaled by the base Immersion up to 50 %, so Immersion 0 stays the original.
+# - `motion`: preferred motion types, first enabled one wins (static, drift, orbit, fly_over,
+#   lift, bloom). Depth = the *Motion* knob.
+# - `attack`: how the section's state arrives. glide = over *Transition length*, landing on the
+#   section's first downbeat; ramp = gradually across the whole section; hit = at the downbeat.
+#
+# v0.12 tuning follows the first in-room listen: "ambience ↑" moves ambience overhead
+# (ambience_height_share) instead of making it louder, and nothing here adds reverb.
+
+[intro]
+intent = "establish the space"
+delta = { immersion = 0.1, ambience_height_share = 0.2 }
+motion = ["drift"]
+attack = "glide"
+
+[verse]
+intent = "intimate, vocal-focused"
+delta = { immersion = -0.15, height_level = -2.0 }
+motion = ["static"]
+attack = "glide"
+
+[pre-chorus]
+intent = "tension: a rising lift"
+delta = { immersion = 0.15, height_level = 1.5 }
+motion = ["lift"]
+attack = "ramp"
+
+[build]
+intent = "tension before the drop"
+delta = { immersion = 0.15, height_level = 2.0 }
+motion = ["lift"]
+attack = "ramp"
+
+[chorus]
+intent = "release: bloom on the downbeat"
+delta = { immersion = 0.3, height_level = 3.0 }
+motion = ["bloom"]
+attack = "glide"
+
+[bridge]
+intent = "contrast: a featured element flies over or orbits"
+delta = { immersion = 0.1 }
+motion = ["fly_over", "orbit"]
+attack = "glide"
+
+[solo]
+intent = "spotlight: the soloist moves front-wide and up"
+delta = { immersion = 0.1, height_level = 1.0 }
+motion = ["lift"]
+attack = "glide"
+
+[breakdown]
+intent = "air"
+delta = { immersion = -0.1, ambience_height_share = 0.2 }
+motion = ["drift"]
+attack = "glide"
+
+[drop]
+intent = "impact: everything opens up on the downbeat"
+delta = { immersion = 0.5, height_level = 4.0 }
+motion = ["bloom"]
+attack = "hit"
+
+[outro]
+intent = "dissolve: fade into the room, drifting up"
+delta = { immersion = 0.1, ambience_height_share = 0.3, direct_elevation = 0.15 }
+motion = ["drift"]
+attack = "ramp"

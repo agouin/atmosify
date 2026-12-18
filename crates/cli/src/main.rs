@@ -1,6 +1,6 @@
 //! `atmosify`: the command-line front end (DESIGN §15.6). Same engine as the GUI.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,10 +8,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use atmosify_core::project::Project;
 use atmosify_core::{EngineKind, Layout, ParamSchema, ParamValues, PresetLibrary, RoomProfile};
+use atmosify_engine::atmos::{self, AtmosConfig};
 use atmosify_engine::export::{self, Bits, ExportOptions, FileFormat};
-use atmosify_engine::playback::{OutputDevice, PlayBuf, Player};
+use atmosify_engine::playback::{self, OutputDevice, PlayBuf, Player};
 use atmosify_engine::separate::{self, Device};
-use atmosify_engine::{Progress, SceneEdits, Target, Track, hdmi, ingest, qc, session, testgen};
+use atmosify_engine::{Progress, SceneEdits, Target, Track, bitstream, hdmi, ingest, qc, session, testgen};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -45,12 +46,39 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Analyse a song's structure: tempo, beats, downbeats, sections, events (DESIGN §7).
+    Analyze {
+        file: PathBuf,
+        /// Print the analysis as JSON (what --import, --analysis and the GUI read back).
+        #[arg(long)]
+        json: bool,
+        /// Also write the analysis JSON to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Use an external analysis: All-In-One or SongFormer-style JSON, an Atmosify analysis
+        /// JSON, or an Audacity label track (sections; beats too when the file has them).
+        #[arg(long)]
+        import: Option<PathBuf>,
+        /// Don't use stems (DSP-only analysis). By default the stem activity (vocals!) is used
+        /// when a separation model is installed (stems are cached per song).
+        #[arg(long)]
+        no_stems: bool,
+        /// Separation quality for the stems: Draft | High | Max.
+        #[arg(long, default_value = "High")]
+        quality: String,
+    },
     /// Render to one or more layouts and write files. FILE may be a `.atmosify.toml` project.
     Render {
         file: PathBuf,
         #[command(flatten)]
         knobs: Knobs,
-        /// Comma-separated: 5.1.2-rh,7.1.4,9.1.6,binaural,stereo …
+        /// Use this structure (sections drive the Director): an `atmosify analyze --json` file,
+        /// All-In-One / SongFormer JSON or Audacity labels.
+        #[arg(long)]
+        analysis: Option<PathBuf>,
+        /// Comma-separated: 5.1.2-rh,7.1.4,9.1.6,binaural,stereo … and `atmos` (real Dolby Atmos
+        /// via AWS MediaConvert: the room's Atmos layout, 5.1.2-FH in the living room → DD+JOC
+        /// .mp4; or a fixed feed: atmos-5.1.4, atmos-7.1.4, atmos-9.1.6).
         #[arg(long, default_value = "5.1.2-rh,stereo")]
         layouts: String,
         #[arg(long, default_value = "flac")]
@@ -59,8 +87,17 @@ enum Cmd {
         bits: u8,
         #[arg(long, default_value = ".")]
         out: PathBuf,
+        /// Submit Atmos jobs without asking (they are billed to your AWS account).
+        #[arg(long, short)]
+        yes: bool,
     },
-    /// Render live to the room (or play an already-rendered multichannel file).
+    /// Real Dolby Atmos via AWS MediaConvert (DESIGN §13.3): setup, status, encode.
+    Atmos {
+        #[command(subcommand)]
+        cmd: AtmosCmd,
+    },
+    /// Render live to the room, play an already-rendered multichannel file, or bitstream an
+    /// AC-3 / E-AC-3 / Dolby Atmos (DD+JOC) / TrueHD file to the AVR (IEC 61937).
     Play {
         file: PathBuf,
         #[command(flatten)]
@@ -140,6 +177,47 @@ enum Cmd {
         file: PathBuf,
         #[arg(long, default_value = "balanced")]
         preset: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AtmosCmd {
+    /// One-time AWS setup: find the private S3 bucket (`atmosify-atmos-*`) and the
+    /// MediaConvert role, or make them with --create; writes ~/.config/atmosify/atmos.toml.
+    Setup {
+        /// Use this bucket (default: the one `atmosify-atmos-*` bucket in the account).
+        #[arg(long)]
+        bucket: Option<String>,
+        /// Create the bucket and role if missing (private bucket, role scoped to it).
+        #[arg(long)]
+        create: bool,
+        /// AWS region for new resources (default: the AWS CLI's).
+        #[arg(long)]
+        region: Option<String>,
+        /// AWS CLI profile (default: the CLI's default credentials).
+        #[arg(long)]
+        profile: Option<String>,
+        /// DD+JOC bitrate in kbit/s: 384 (5.1.4/7.1.4), 448, 576, 640, 768, 1024.
+        #[arg(long)]
+        bitrate: Option<u32>,
+        /// Keep each job's S3 objects after download (default: delete them).
+        #[arg(long)]
+        keep_remote: Option<bool>,
+    },
+    /// Check credentials, bucket and role; show leftovers and how to revoke the setup.
+    Status,
+    /// Encode an exported multichannel WAV (5.1.4, 7.1.4, 9.1.6, or 5.1.2-RH/-FH) to real Atmos.
+    Encode {
+        file: PathBuf,
+        /// Layout of FILE (default: its `.atmosify.json` sidecar, else by channel count).
+        #[arg(long)]
+        layout: Option<String>,
+        /// Output folder (default: next to FILE).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Submit without asking (billed to your AWS account).
+        #[arg(long, short)]
+        yes: bool,
     },
 }
 
@@ -282,7 +360,29 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Render { file, knobs, layouts, format, bits, out } => {
+        Cmd::Analyze { file, json, out, import, no_stems, quality } => {
+            let mut p = PresetLibrary::builtin().balanced().resolve();
+            p.set("separation_quality", atmosify_core::Value::Choice(quality));
+            p.set("use_stems", atmosify_core::Value::Bool(!no_stems));
+            let track = with_progress(|pr| load_track(&file, &p, sep, pr))?;
+            let mut a = (*track.analysis()).clone();
+            if let Some(path) = import {
+                a = atmosify_engine::analysis::import::import(&path, track.audio.duration_s())?.apply(&a);
+            }
+            let text = serde_json::to_string_pretty(&a)?;
+            if let Some(o) = &out {
+                std::fs::write(o, &text).with_context(|| format!("writing {}", o.display()))?;
+            }
+            if json {
+                println!("{text}");
+            } else {
+                print_analysis(&track.display_name(), &a);
+                if let Some(o) = out {
+                    println!("→ {}", o.display());
+                }
+            }
+        }
+        Cmd::Render { file, knobs, analysis, layouts, format, bits, out, yes } => {
             let (mut p, mut engine, mut preset_name) = resolve_knobs(&knobs)?;
             let mut edits = SceneEdits::default();
             let mut file = file;
@@ -300,19 +400,38 @@ fn main() -> Result<()> {
                 if let Some(a) = proj.accents.clone() {
                     edits.accents = a;
                 }
+                if let Some(a) = proj.analysis.clone() {
+                    edits.analysis = Some(Arc::new(a));
+                }
                 file = proj.input.clone();
             }
+            let import = analysis;
+            let targets: Vec<String> = layouts.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let n_atmos = targets.iter().filter(|t| atmos::is_target(t)).count();
+            let atmos_cfg = if n_atmos > 0 {
+                let cfg = atmos_config()?;
+                confirm_atmos(&cfg, ingest::probe(&file)?.duration_s, n_atmos, yes)?;
+                Some(cfg)
+            } else {
+                None
+            };
             let opts = ExportOptions {
-                targets: layouts.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                targets,
                 format: if format.eq_ignore_ascii_case("wav") { FileFormat::Wav } else { FileFormat::Flac },
                 bits: Bits::from_u8(bits),
                 out_dir: out,
                 room: room.clone(),
                 preset_name,
                 edits,
+                atmos: atmos_cfg,
             };
+            let mut opts = opts;
             let files = with_progress(|pr| {
                 let track = load_track(&file, &p, sep, pr)?;
+                if let Some(path) = &import {
+                    let a = atmosify_engine::analysis::import::import(path, track.audio.duration_s())?.apply(&track.analysis());
+                    opts.edits.analysis = Some(Arc::new(a));
+                }
                 export::export(&track, &p, engine, &opts, pr)
             })?;
             for f in files {
@@ -321,6 +440,9 @@ fn main() -> Result<()> {
         }
         Cmd::Play { file, knobs, device, original, start } => {
             let probe = ingest::probe(&file)?;
+            if bitstream::burst_for(&probe.codec).is_some() {
+                return play_bitstream(&file, &device, &room);
+            }
             if probe.channels > 2 {
                 return play_file(&file, &probe, &device, &room);
             }
@@ -386,7 +508,7 @@ fn main() -> Result<()> {
                 let probe = ingest::probe(&f)?;
                 let layout = layout_for_file(&probe, &room).with_context(|| format!("{}: can't infer a layout for {} channels", f.display(), probe.channels))?;
                 let (x, rate) = ingest::decode_interleaved(&f, probe.channels, None, None)?;
-                let chans = file_to_canonical(&x, &layout, probe.channels as usize);
+                let chans = playback::file_to_canonical(&x, &layout, probe.channels as usize);
                 let rep = qc::report(&chans, &layout, rate);
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             }
@@ -538,6 +660,7 @@ fn main() -> Result<()> {
                 put(format!("{base} [residual, consistent]"), &res)?;
             }
         }
+        Cmd::Atmos { cmd } => atmos_cmd(cmd, &room)?,
         Cmd::Devices => {
             let all = hdmi::list();
             if all.is_empty() {
@@ -556,31 +679,46 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn layout_for_file(probe: &ingest::Probe, room: &RoomProfile) -> Option<Layout> {
-    let id = match probe.channels {
-        2 => "2.0",
-        6 => "5.1",
-        8 => room.live.layout.as_str(),
-        10 => "5.1.4",
-        12 => "7.1.4",
-        14 => "9.1.4",
-        16 => "9.1.6",
-        _ => return None,
-    };
-    Layout::builtin(id).map(|l| room.resolve(&l))
+fn print_analysis(name: &str, a: &atmosify_core::Analysis) {
+    let bars = a.downbeats.len();
+    println!(
+        "{name} · {} · {} · {}/4 · {} beats, {bars} bars · source: {}{}",
+        ingest::fmt_time(a.duration_s),
+        a.tempo_bpm.map(|t| format!("{t:.1} BPM")).unwrap_or_else(|| "no steady beat".into()),
+        a.beats_per_bar,
+        a.beats.len(),
+        a.source,
+        if a.edited { " (edited)" } else { "" }
+    );
+    println!("  {:>2}  {:>8}  {:>8}  {:>4}  {:<13} conf", "#", "start", "end", "bars", "section");
+    for (i, s) in a.sections.iter().enumerate() {
+        println!(
+            "  {:>2}  {:>8}  {:>8}  {:>4.0}  {:<13} {:.2}{}",
+            i + 1,
+            ingest::fmt_time(s.start_s),
+            ingest::fmt_time(s.end_s),
+            a.bars_in(s.start_s, s.end_s),
+            s.title(),
+            s.confidence,
+            if s.director.is_default() { "" } else { "  (Director override)" }
+        );
+    }
+    let mut kinds: Vec<&str> = a.events.iter().map(|e| e.kind.as_str()).collect();
+    kinds.sort();
+    kinds.dedup();
+    let ev: Vec<String> = kinds
+        .iter()
+        .map(|k| {
+            let times: Vec<String> = a.events.iter().filter(|e| e.kind == *k).take(6).map(|e| ingest::fmt_time(e.time_s)).collect();
+            let n = a.events.iter().filter(|e| e.kind == *k).count();
+            format!("{k} ×{n} ({}{})", times.join(", "), if n > 6 { ", …" } else { "" })
+        })
+        .collect();
+    println!("events: {}", if ev.is_empty() { "none".into() } else { ev.join(" · ") });
 }
 
-/// ffmpeg decodes in the file's (mask) order; map back to canonical order.
-fn file_to_canonical(x: &[f32], layout: &Layout, n: usize) -> Vec<Vec<f32>> {
-    let frames = x.len() / n;
-    let order = layout.wav_order().map(|(o, _)| o).unwrap_or_else(|| (0..n).collect());
-    let mut chans = vec![vec![0f32; frames]; layout.channels()];
-    for (file_ch, &canon) in order.iter().enumerate().take(n) {
-        for f in 0..frames {
-            chans[canon][f] = x[f * n + file_ch];
-        }
-    }
-    chans
+fn layout_for_file(probe: &ingest::Probe, room: &RoomProfile) -> Option<Layout> {
+    playback::layout_for_channels(probe.channels, room)
 }
 
 fn play_file(file: &Path, probe: &ingest::Probe, device: &str, room: &RoomProfile) -> Result<()> {
@@ -589,12 +727,185 @@ fn play_file(file: &Path, probe: &ingest::Probe, device: &str, room: &RoomProfil
         bail!("{} channels can't go over HDMI PCM (8 max). Use the AWS Atmos path for 5.1.4+.", layout.channels());
     }
     let (x, rate) = ingest::decode_interleaved(file, probe.channels, None, None)?;
-    let chans = file_to_canonical(&x, &layout, probe.channels as usize);
+    let chans = playback::file_to_canonical(&x, &layout, probe.channels as usize);
     let player = open_output(device, &layout, room, rate)?;
     if let Some(c) = player.status().chmap_readback {
         eprintln!("Channel map (driver readback): {c}");
     }
     player.set_buffers(None, Some(Arc::new(PlayBuf::from_planar(&chans, rate))));
     play_blocking(&player, 0, rate, &[]);
+    Ok(())
+}
+
+// ── Real Atmos (AWS MediaConvert, DESIGN §13.3) ──────────────────────────────────────
+
+fn atmos_config() -> Result<AtmosConfig> {
+    AtmosConfig::load()?.context("real Atmos needs a one-time AWS setup first: run `atmosify atmos setup` (see `atmosify atmos setup --help`)")
+}
+
+/// Show the cost estimate and ask before anything is uploaded or billed.
+fn confirm_atmos(cfg: &AtmosConfig, seconds: f64, jobs: usize, yes: bool) -> Result<()> {
+    let usd = cfg.estimate_usd(seconds) * jobs as f64;
+    eprintln!(
+        "Real Atmos: {jobs} AWS MediaConvert job{} · {} of audio · ≈ ${usd:.3} (estimate) billed to your AWS account · uploads to s3://{}",
+        if jobs == 1 { "" } else { "s" },
+        ingest::fmt_time(seconds),
+        cfg.bucket
+    );
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("not submitted: pass --yes to submit Atmos jobs without a prompt");
+    }
+    eprint!("Submit? [y/N] ");
+    std::io::stderr().flush().ok();
+    let mut a = String::new();
+    std::io::stdin().read_line(&mut a)?;
+    if matches!(a.trim().to_ascii_lowercase().as_str(), "y" | "yes") { Ok(()) } else { bail!("not submitted") }
+}
+
+fn atmos_cmd(cmd: AtmosCmd, room: &RoomProfile) -> Result<()> {
+    match cmd {
+        AtmosCmd::Setup { bucket, create, region, profile, bitrate, keep_remote } => {
+            let mut cfg = AtmosConfig::load()?.unwrap_or_default();
+            if let Some(p) = profile {
+                cfg.profile = p;
+            }
+            let aws = atmos::Aws { region: region.clone().unwrap_or_default(), profile: cfg.profile.clone() };
+            let found = atmos::discover(&aws)?;
+            println!("AWS account {}", found.account);
+            let bucket = match bucket {
+                Some(b) => b,
+                None => match found.buckets.as_slice() {
+                    [b] => b.clone(),
+                    [] if create => {
+                        let r = region.clone().or(found.default_region.clone()).context("no region: pass --region")?;
+                        let b = atmos::create_bucket(&aws, &r)?;
+                        println!("created private bucket s3://{b} ({r})");
+                        b
+                    }
+                    [] => bail!("no `{}*` bucket in this account: rerun with --create to make one (private; job files expire after 7 days)", atmos::BUCKET_PREFIX),
+                    many => bail!("several Atmosify buckets ({}): pick one with --bucket", many.join(", ")),
+                },
+            };
+            cfg.bucket = bucket.clone();
+            cfg.region = atmos::bucket_region(&aws, &bucket)?;
+            let aws = atmos::Aws { region: cfg.region.clone(), profile: cfg.profile.clone() };
+            cfg.role_arn = match (found.role_arn, create) {
+                (Some(arn), false) => arn,
+                (_, true) => {
+                    let arn = atmos::create_role(&aws, &bucket)?;
+                    println!("role {arn}: MediaConvert may read/write s3://{bucket} only");
+                    arn
+                }
+                (None, false) => bail!("no IAM role `{}`: rerun with --create to make it (scoped to s3://{bucket})", atmos::ROLE_NAME),
+            };
+            if let Some(b) = bitrate {
+                if !atmos::BITRATES_KBPS.contains(&b) {
+                    bail!("bitrate must be one of {:?} kbit/s", atmos::BITRATES_KBPS);
+                }
+                cfg.bitrate_kbps = b;
+            }
+            if let Some(k) = keep_remote {
+                cfg.keep_remote = k;
+            }
+            let path = cfg.save()?;
+            println!("bucket  s3://{} ({})", cfg.bucket, cfg.region);
+            println!("role    {}", cfg.role_arn);
+            println!("encode  EAC3_ATMOS {} kbit/s · ≈ ${:.4}/min (estimate) · S3 job files {}", cfg.bitrate_kbps, cfg.usd_per_minute, if cfg.keep_remote { "kept" } else { "deleted after download" });
+            println!("saved   {}", path.display());
+        }
+        AtmosCmd::Status => {
+            let cfg = atmos_config()?;
+            let st = atmos::status(&cfg)?;
+            let show = |r: &Result<String, String>| match r {
+                Ok(s) => format!("ok   {s}"),
+                Err(e) => format!("FAIL {e}"),
+            };
+            println!("config   {}", AtmosConfig::path().map(|p| p.display().to_string()).unwrap_or_default());
+            println!("account  {}{}", st.account, if cfg.profile.is_empty() { String::new() } else { format!(" (profile {})", cfg.profile) });
+            println!("bucket   {}", show(&st.bucket));
+            println!("role     {}", show(&st.role));
+            println!("encode   EAC3_ATMOS {} kbit/s in {} · ≈ ${:.4}/output min (estimate)", cfg.bitrate_kbps, cfg.region, cfg.usd_per_minute);
+            match st.leftovers {
+                Some(0) => println!("jobs/    empty"),
+                Some(n) => println!("jobs/    {n} object(s) left over: `aws s3 rm s3://{}/jobs/ --recursive` removes them", cfg.bucket),
+                None => {}
+            }
+            println!("revoke   aws s3 rb s3://{} --force && aws iam delete-role-policy --role-name {} --policy-name {} && aws iam delete-role --role-name {}", cfg.bucket, atmos::ROLE_NAME, atmos::ROLE_POLICY, atmos::ROLE_NAME);
+        }
+        AtmosCmd::Encode { file, layout, out, yes } => {
+            let cfg = atmos_config()?;
+            let probe = ingest::probe(&file)?;
+            let side = file.with_extension("atmosify.json");
+            let prov: Option<atmosify_core::project::Provenance> = std::fs::read_to_string(&side).ok().and_then(|s| serde_json::from_str(&s).ok());
+            let l = match layout.or_else(|| prov.as_ref().map(|p| p.layout.clone())) {
+                Some(id) => room.resolve(&Layout::builtin(&id).with_context(|| format!("unknown layout `{id}`"))?),
+                None => layout_for_file(&probe, room).with_context(|| format!("can't infer a layout for {} channels: pass --layout", probe.channels))?,
+            };
+            if l.channels() != probe.channels as usize {
+                bail!("{} has {} channels, layout {} has {}", file.display(), probe.channels, l.name, l.channels());
+            }
+            confirm_atmos(&cfg, probe.duration_s, 1, yes)?;
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let tag = format!("[{}]", l.name);
+            let label = format!("[Atmos {}]", l.name);
+            let name = if stem.contains(&tag) { stem.replace(&tag, &label) } else { format!("{stem} {label}") };
+            let dir = out.unwrap_or_else(|| file.parent().map(Path::to_path_buf).unwrap_or_default());
+            let dst = dir.join(format!("{name}.mp4"));
+            let enc = with_progress(|pr| {
+                pr.stage("Decoding");
+                let (x, rate) = ingest::decode_interleaved(&file, probe.channels, Some(atmosify_core::PROJECT_RATE), None)?;
+                let chans = playback::file_to_canonical(&x, &l, probe.channels as usize);
+                atmos::encode(&cfg, &chans, &l, rate, &dst, pr)
+            })?;
+            if let Some(mut p) = prov {
+                p.layout = format!("Atmos {}", l.name);
+                p.channel_order = atmos::SLOTS.iter().map(|s| s.to_string()).collect();
+                p.atmos = Some(enc.provenance());
+                std::fs::write(dst.with_extension("atmosify.json"), serde_json::to_string_pretty(&p)?)?;
+            }
+            print_encoded(&enc);
+        }
+    }
+    Ok(())
+}
+
+fn print_encoded(e: &atmos::Encoded) {
+    eprintln!(
+        "{} · {} kbit/s · {} · job {} · billed {} (≈ ${:.3}) · {:.0} MB up · {:.0} s{}",
+        e.mode.api(),
+        e.bitrate_kbps,
+        e.profile,
+        e.job_id,
+        ingest::fmt_time(e.billed_seconds),
+        e.estimated_usd,
+        e.upload_bytes as f64 / 1e6,
+        e.seconds,
+        if e.reused { " (reused a kept output)" } else { "" }
+    );
+    println!("{}", e.path.display());
+}
+
+/// IEC 61937 passthrough to the AVR (the Atmos files from `atmos`, or any AC-3/E-AC-3/TrueHD).
+fn play_bitstream(file: &Path, device: &str, room: &RoomProfile) -> Result<()> {
+    let setting = if device == "auto" { room.live.device.as_str() } else { device };
+    let info = bitstream::prepare(file, setting, room.live.monitor_name.as_deref())?;
+    eprintln!("Bitstreaming {} · {}", file.display(), info.describe());
+    if info.profile.contains("Atmos") {
+        eprintln!("Expect \"Dolby Atmos\" on the AVR (any sound mode: the AVR decodes and renders it).");
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let total = info.duration_s;
+    let mut last = -1i64;
+    bitstream::play(&info, file, 0.0, &stop, |t| {
+        if t as i64 != last {
+            last = t as i64;
+            eprint!("\r\x1b[K{} / {}", ingest::fmt_time(t), ingest::fmt_time(total));
+            std::io::stderr().flush().ok();
+        }
+    })?;
+    eprintln!();
     Ok(())
 }

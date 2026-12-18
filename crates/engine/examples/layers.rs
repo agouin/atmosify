@@ -30,11 +30,13 @@ fn main() -> anyhow::Result<()> {
     let room = RoomProfile::living_room();
     let layout = room.resolve(&Layout::builtin(args.get(3).map(String::as_str).unwrap_or("5.1.4")).unwrap());
     let edits = SceneEdits::default();
-    let cues = track.cues();
+    let analysis = track.analysis();
+    let cues = track.cues(&analysis);
     let mut ctx = SceneCtx::new(&layout, track.rate(), layers.len as u64);
     ctx.stems = layers.stems.as_ref();
-    ctx.cues = cues.as_ref();
+    ctx.cues = Some(&cues);
     ctx.accents = &edits.accents;
+    ctx.analysis = Some(&analysis);
     let scene = placement::build_scene(&ctx, &p, preset.engine);
     for o in &scene.objects {
         let one = atmosify_core::Scene { rate: scene.rate, len: scene.len, objects: vec![o.clone()] };

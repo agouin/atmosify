@@ -32,9 +32,12 @@ description = "Halfway: a clearly immersive stage with tasteful section dynamics
 character = 0.5
 [balanced.values]
 
+# Max Wow v0.11, after the first in-room listen ("separation could go further"; "did not need the
+# added reverb"): no ambience boost over the recording's own reverb, no Mirror copies, no anchor
+# spill, and Stem spread keeps the drums in front and the other instruments around you.
 [max-wow]
 name = "Max Wow"
-description = "Inside the band; the mix evolves by section."
+description = "Inside the band: drums in front, the other instruments around you, every part in its own place; the mix evolves by section."
 character = 1.0
 [max-wow.values]
 immersion = 1.0
@@ -45,10 +48,11 @@ direct_elevation = 0.15
 surround_level = 0.0
 height_level = 0.0
 height_air = 0.6
-ambience = 1.5
+ambience = 1.0
 ambience_height_share = 0.6
-stem_anchor = 0.1
-mirror_amount = 0.3
+stem_anchor = 0.0
+stem_spread = 1.0
+mirror_amount = 0.0
 director_depth = 1.0
 motion = 0.7
 accents = true

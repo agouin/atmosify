@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use atmosify_core::analysis::{ANALYSIS_VERSION, Analysis};
+use atmosify_core::analysis::Analysis;
 use atmosify_core::geom::db_to_lin;
 use atmosify_core::{Accent, EngineKind, Layout, Overrides, PROJECT_RATE, ParamValues, RoomProfile, Scene};
 use atmosify_dsp::binaural::{self, VirtualSpeaker};
 use atmosify_dsp::loudness;
 use parking_lot::{Mutex, RwLock};
 
+use crate::analysis::{self, Features};
 use crate::decompose::{self, LayerSet};
 use crate::ingest::{self, Probe, Stereo};
 use crate::placement::{self, Cues, SceneCtx};
@@ -31,24 +32,45 @@ pub struct Track {
     pub overview: Overview,
     /// The DSP-only (Phase-1) layer set: always available.
     pub layers: Arc<LayerSet>,
-    pub analysis: Analysis,
+    /// Frame features of the mix (structure analysis input; computed once).
+    pub features: Arc<Features>,
+    /// Atmosify's own structure analysis: DSP-only at load, re-run with the stems' activity
+    /// once they arrive (Phase 3).
+    analysis: RwLock<Arc<Analysis>>,
     /// Neural stems, once separated (Phase 2).
     stems: RwLock<Option<Arc<StemData>>>,
     /// The stem layer set for the last separation character used (rebuilt when it changes).
     stem_layers: Mutex<Option<(u32, Arc<LayerSet>)>>,
 }
 
-/// Per-layer overrides and accent rules: scene edits beyond the knobs.
+/// Per-layer overrides, accent rules and the edited structure: scene edits beyond the knobs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneEdits {
     pub overrides: Overrides,
     pub accents: Vec<Accent>,
+    /// The structure as edited on the timeline or imported; `None` = the track's own analysis.
+    pub analysis: Option<Arc<Analysis>>,
 }
 
 impl Default for SceneEdits {
     fn default() -> Self {
-        SceneEdits { overrides: Overrides::default(), accents: atmosify_core::accents::builtin() }
+        SceneEdits { overrides: Overrides::default(), accents: atmosify_core::accents::builtin(), analysis: None }
     }
+}
+
+impl SceneEdits {
+    /// The structure a render uses: the edited one, else the track's analysis.
+    pub fn analysis_for(&self, track: &Track) -> Arc<Analysis> {
+        self.analysis.clone().unwrap_or_else(|| track.analysis())
+    }
+}
+
+/// Analyse features (+ stems), carrying over the source-QA loudness.
+fn analysis_of(features: &Features, stems: Option<&StemData>, qa: &SourceQa) -> Analysis {
+    let mut a = analysis::analyze(features, stems);
+    a.integrated_lufs = Some(qa.integrated_lufs);
+    a.true_peak_dbtp = Some(qa.true_peak_db);
+    a
 }
 
 impl Track {
@@ -64,13 +86,10 @@ impl Track {
         let qa = qa::assess(&audio, &probe);
         let overview = qa::overview(&audio, 4000);
         let layers = decompose::decompose(&audio, progress)?;
-        let analysis = Analysis {
-            version: ANALYSIS_VERSION,
-            duration_s: audio.duration_s(),
-            integrated_lufs: Some(qa.integrated_lufs),
-            true_peak_dbtp: Some(qa.true_peak_db),
-            ..Default::default()
-        };
+        progress.check()?;
+        progress.stage("Analysing structure");
+        let features = analysis::features::compute(&audio);
+        let analysis = analysis_of(&features, None, &qa);
         Ok(Track {
             path: path.to_path_buf(),
             hash,
@@ -79,7 +98,8 @@ impl Track {
             qa,
             overview,
             layers: Arc::new(layers),
-            analysis,
+            features: Arc::new(features),
+            analysis: RwLock::new(Arc::new(analysis)),
             stems: RwLock::new(None),
             stem_layers: Mutex::new(None),
         })
@@ -91,7 +111,8 @@ impl Track {
         let layers = decompose::decompose(&audio, progress)?;
         let overview = qa::overview(&audio, 4000);
         let qa = SourceQa { lossless: true, integrated_lufs: render::loudness(&[audio.l.clone(), audio.r.clone()], &Layout::builtin("2.0").unwrap(), audio.rate), ..Default::default() };
-        let analysis = Analysis { version: ANALYSIS_VERSION, duration_s: audio.duration_s(), integrated_lufs: Some(qa.integrated_lufs), ..Default::default() };
+        let features = analysis::features::compute(&audio);
+        let analysis = analysis_of(&features, None, &qa);
         Ok(Track {
             path: PathBuf::from(name),
             hash: "0".repeat(32),
@@ -100,19 +121,35 @@ impl Track {
             qa,
             overview,
             layers: Arc::new(layers),
-            analysis,
+            features: Arc::new(features),
+            analysis: RwLock::new(Arc::new(analysis)),
             stems: RwLock::new(None),
             stem_layers: Mutex::new(None),
         })
+    }
+
+    /// Atmosify's own analysis of the song (with stem activity once separated).
+    pub fn analysis(&self) -> Arc<Analysis> {
+        self.analysis.read().clone()
+    }
+
+    /// Re-run the structure analysis (with the stems, if separated).
+    pub fn reanalyze(&self) -> Arc<Analysis> {
+        let stems = self.stem_data();
+        let a = Arc::new(analysis_of(&self.features, stems.as_deref(), &self.qa));
+        *self.analysis.write() = a.clone();
+        a
     }
 
     pub fn stem_data(&self) -> Option<Arc<StemData>> {
         self.stems.read().clone()
     }
 
+    /// Keep separated stems; the structure analysis is re-run with their activity.
     pub fn set_stems(&self, data: StemData) {
         *self.stem_layers.lock() = None;
         *self.stems.write() = Some(Arc::new(data));
+        self.reanalyze();
     }
 
     /// Separate this track per `plan` (or load the cached stems) and keep them.
@@ -159,14 +196,22 @@ impl Track {
         Ok(set)
     }
 
-    /// Stem activity and drum events, for element accents.
-    pub fn cues(&self) -> Option<Cues> {
-        let d = self.stem_data()?;
-        Some(Cues { activity: d.names.iter().cloned().zip(d.activity.iter().cloned()).collect(), events: d.crashes.clone() })
+    /// Stem activity, drum crashes and the analysis events, for accents.
+    pub fn cues(&self, analysis: &Analysis) -> Cues {
+        let mut events = analysis.events.clone();
+        let mut activity = Default::default();
+        if let Some(d) = self.stem_data() {
+            activity = d.names.iter().cloned().zip(d.activity.iter().cloned()).collect();
+            events.extend(d.crashes.iter().cloned());
+        }
+        events.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+        Cues { activity, events }
     }
 
     pub fn display_name(&self) -> String {
         match (&self.probe.artist, &self.probe.title) {
+            // Some taggers put the artist in the title too: no "A - A - Title".
+            (Some(a), Some(t)) if t.starts_with(&format!("{a} - ")) => t.clone(),
             (Some(a), Some(t)) => format!("{a} - {t}"),
             (None, Some(t)) => t.clone(),
             _ => self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
@@ -242,15 +287,17 @@ pub fn target_lufs(p: &ParamValues, source_lufs: f32) -> Option<f32> {
 /// Build the scene and render it to speaker feeds before the remaster/master stages.
 pub fn render_raw(track: &Track, p: &ParamValues, engine: EngineKind, layout: &Layout, edits: &SceneEdits, progress: Option<&Progress>) -> Result<(Scene, Vec<Vec<f32>>)> {
     let layers = track.layers_for(p, progress)?;
-    let cues = track.cues();
+    let analysis = edits.analysis_for(track);
+    let cues = track.cues(&analysis);
     let ctx = SceneCtx {
         layout,
         rate: track.rate(),
         len: layers.len as u64,
         stems: layers.stems.as_ref(),
-        cues: cues.as_ref(),
+        cues: Some(&cues),
         overrides: &edits.overrides,
         accents: &edits.accents,
+        analysis: Some(&analysis),
     };
     let scene = placement::build_scene(&ctx, p, engine);
     if let Some(pr) = progress {
@@ -325,12 +372,17 @@ pub fn render_for(track: &Track, p: &ParamValues, engine: EngineKind, target: &T
     Ok(Rendered { target: target.clone(), out_layout, scene_layout, b: chans, a, scene, report })
 }
 
-/// Null test (§16.1): Immersion 0 must reproduce the original on L/R and silence elsewhere.
+/// Null test (§16.1): Immersion 0 must reproduce the original on L/R and silence elsewhere,
+/// with the Director, motion and accents running on the song's sections.
 /// Returns the worst residual in dBFS (≤ −90 dB passes).
 pub fn null_test(track: &Track, layout: &Layout, p: &ParamValues, engine: EngineKind) -> Result<f32> {
+    null_test_with(track, layout, p, engine, &SceneEdits::default())
+}
+
+pub fn null_test_with(track: &Track, layout: &Layout, p: &ParamValues, engine: EngineKind, edits: &SceneEdits) -> Result<f32> {
     let mut q = p.clone();
     q.set("immersion", atmosify_core::Value::Num(0.0));
-    let (_, chans) = render_raw(track, &q, engine, layout, &SceneEdits::default(), None)?;
+    let (_, chans) = render_raw(track, &q, engine, layout, edits, None)?;
     let (il, ir) = (layout.index_of("L").unwrap_or(0), layout.index_of("R").unwrap_or(1));
     let mut worst = 0f32;
     for (c, buf) in chans.iter().enumerate() {
@@ -347,7 +399,7 @@ pub fn null_test(track: &Track, layout: &Layout, p: &ParamValues, engine: Engine
 mod tests {
     use super::*;
     use crate::separate::StemSet;
-    use atmosify_core::PresetLibrary;
+    use atmosify_core::{PresetLibrary, Role};
 
     /// A synthetic song and made-up "stems" (deliberately not summing to the mix).
     fn track_with_stems() -> Track {
@@ -392,6 +444,68 @@ mod tests {
         track
     }
 
+    /// Sections over the 6-s synthetic song at 240 BPM (1-s bars): intro, chorus, bridge.
+    fn sections() -> SceneEdits {
+        use atmosify_core::analysis::{Section, SectionLabel};
+        let mut a = Analysis { duration_s: 6.0, tempo_bpm: Some(240.0), source: "test".into(), ..Default::default() };
+        a.beats = (0..24).map(|i| i as f64 * 0.25).collect();
+        a.downbeats = (0..6).map(|i| i as f64).collect();
+        a.sections = vec![
+            Section::new(0.0, 2.0, SectionLabel::Intro),
+            Section::new(2.0, 4.0, SectionLabel::Chorus),
+            Section::new(4.0, 6.0, SectionLabel::Bridge),
+        ];
+        SceneEdits { analysis: Some(Arc::new(a)), ..Default::default() }
+    }
+
+    #[test]
+    fn director_and_motion_keep_the_null_and_move_only_unpinned_parts() {
+        let track = track_with_stems();
+        let layout = RoomProfile::living_room().resolve(&Layout::builtin("7.1.4").unwrap());
+        let mut p = PresetLibrary::builtin().get("max-wow").unwrap().resolve();
+        for (k, v) in [("director_depth", 1.0), ("motion", 1.0)] {
+            p.set(k, atmosify_core::Value::Num(v));
+        }
+        let edits = sections();
+        let db = null_test_with(&track, &layout, &p, EngineKind::Parametric, &edits).unwrap();
+        assert!(db <= -90.0, "null with Director + motion: {db:.1} dB");
+        // Balanced (Immersion 50 %): the chorus is more immersive than the intro.
+        let mut b = PresetLibrary::builtin().balanced().resolve();
+        b.set("motion", atmosify_core::Value::Num(0.0));
+        let (scene, _) = render_raw(&track, &b, EngineKind::Parametric, &layout, &edits, None).unwrap();
+        let o = scene.objects.iter().find(|o| o.name == "Other d0 L").expect("other d0");
+        let (intro, chorus) = (o.pos_at(48_000), o.pos_at(3 * 48_000 + 24_000));
+        let front = |v: atmosify_core::Vec3| v.y;
+        assert!(front(chorus) < front(intro) - 0.02, "chorus {chorus:?} vs intro {intro:?}");
+        // With motion: unpinned instruments move; the pinned vocal and the low band don't.
+        let (scene, chans) = render_raw(&track, &p, EngineKind::Parametric, &layout, &edits, None).unwrap();
+        assert!(chans.iter().all(|c| c.iter().all(|v| v.is_finite())));
+        let moving: Vec<&atmosify_core::AudioObject> = scene.objects.iter().filter(|o| o.blocks.len() > 8 && o.moves()).collect();
+        assert!(moving.iter().any(|o| o.group == "other" && o.role == Role::Direct), "no moving instrument");
+        assert!(!moving.iter().any(|o| o.group == "vocals" || o.group == "bass" || o.role == Role::Low || o.role == Role::Ambience));
+        // The bridge flies the featured instrument (other) up toward the top.
+        let fly = scene.objects.iter().filter(|o| o.group == "other" && o.role == Role::Direct).map(|o| o.pos_at(5 * 48_000).z).fold(0f32, f32::max);
+        assert!(fly > 0.3, "fly-over height {fly}");
+    }
+
+    #[test]
+    fn chorus_lift_moves_the_vocal_reverb_up() {
+        let track = track_with_stems();
+        let layout = RoomProfile::living_room().resolve(&Layout::builtin("5.1.2-fh").unwrap());
+        let p = PresetLibrary::builtin().balanced().resolve();
+        let edits = sections();
+        let (scene, _) = render_raw(&track, &p, EngineKind::Parametric, &layout, &edits, None).unwrap();
+        let lift: Vec<_> = scene.objects.iter().filter(|o| o.name.contains("✦ Chorus lift")).collect();
+        assert!(!lift.is_empty(), "no chorus-lift copies");
+        for o in &lift {
+            assert!(o.gain_db_at(24_000) < -120.0 && o.gain_db_at(3 * 48_000) > -60.0, "{}: on only in the chorus", o.name);
+            assert!(o.first_pos().z > 0.3);
+        }
+        // `move`: the vocal ambience at home is turned down in the chorus.
+        let home = scene.objects.iter().find(|o| o.name == "Vocals amb L").unwrap();
+        assert!(home.gain_db_at(3 * 48_000) < home.gain_db_at(24_000) - 1.0);
+    }
+
     #[test]
     fn stems_null_test_passes_for_every_preset() {
         let track = track_with_stems();
@@ -413,7 +527,13 @@ mod tests {
         let lib = PresetLibrary::builtin();
         let layout = RoomProfile::living_room().resolve(&Layout::builtin("7.1.4").unwrap());
         let p = lib.get("max-wow").unwrap().resolve();
-        let (scene, chans) = render_raw(&track, &p, EngineKind::Parametric, &layout, &SceneEdits::default(), None).unwrap();
+        // "Vocal entry: reverb up" is off by default (v0.11) …
+        let (scene, _) = render_raw(&track, &p, EngineKind::Parametric, &layout, &SceneEdits::default(), None).unwrap();
+        assert!(!scene.objects.iter().any(|o| o.name.contains("Vocal entry")));
+        // … and fires when enabled.
+        let mut edits = SceneEdits::default();
+        edits.accents.iter_mut().filter(|a| a.id == "vocal-entry-air").for_each(|a| a.enabled = true);
+        let (scene, chans) = render_raw(&track, &p, EngineKind::Parametric, &layout, &edits, None).unwrap();
         assert!(scene.objects.iter().any(|o| o.group == "vocals"));
         // Vocals sing for 3.5 s (≥ 2 s: "vocal entry" fires), then rest 2.5 s (< 4 s: no
         // "instrumental bloom").

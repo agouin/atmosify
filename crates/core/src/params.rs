@@ -3,8 +3,8 @@
 //! Defaults are the **Balanced** anchor. Presets are sparse value sets over these defaults.
 //! Each knob records the roadmap phase in which it becomes audible (`phase`): phase-1 knobs
 //! drive the DSP-only engine; phase-2 knobs need neural stems (audible once a separation model
-//! is installed and the song's stems exist); phase-3 (sections) knobs are stored with projects
-//! and presets but inert until the structure analysis lands. The GUI shows that.
+//! is installed and the song's stems exist); phase-3 (sections) knobs need the structure
+//! analysis (sections, beats), which every loaded song gets. The GUI shows that.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -41,7 +41,7 @@ impl Value {
 }
 
 /// The roadmap phase built so far: knobs with `phase` ≤ this can be audible.
-pub const CURRENT_PHASE: u8 = 2;
+pub const CURRENT_PHASE: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Group {
@@ -243,7 +243,7 @@ static SCHEMA: LazyLock<ParamSchema> = LazyLock::new(|| ParamSchema {
         p("immersion", Spatial, "Immersion", num(0.0, 1.0, 0.01, Percent), n(0.5), E, false, 1,
           "Master departure from the original stereo. 0% reproduces it exactly (sum-preserving)."),
         p("azimuth_warp", Spatial, "Azimuth warp", num(0.0, 1.0, 0.01, Ratio), n(0.25), L, true, 1,
-          "How far the stereo stage wraps around you: ±30° maps to ±(30° + warp × 140°)."),
+          "How far the stereo stage wraps around you: ±30° maps to ±(30° + warp × 140°). Past the side walls the wrap is compressed into the rear corners (±135°), so hard-left and hard-right parts never meet behind you."),
         p("front_width", Spatial, "Front width", num(60.0, 120.0, 1.0, Deg), n(75.0), L, true, 1,
           "Spread of the front stage across L–C–R; above 60° it reaches past the fronts."),
         p("center", Spatial, "Center", Kind::Choice(CENTER_MODES), c("Subtle"), STEP, true, 1,
@@ -269,6 +269,8 @@ static SCHEMA: LazyLock<ParamSchema> = LazyLock::new(|| ParamSchema {
           "Place neural stems (vocals, drums, bass, other) instead of the DSP-only layers, once the song is separated."),
         p("stem_anchor", Stems, "Stem anchor", num(0.0, 1.0, 0.01, Percent), n(0.4), L, true, 2,
           "Share (power) of each moved stem kept at its original position (anchor/spill, §8.5)."),
+        p("stem_spread", Stems, "Stem spread", num(0.0, 1.0, 0.01, Percent), n(0.0), L, true, 2,
+          "Keeps moved stems out of each other's way. 0%: every instrument stem wraps the same way, so a left-panned hi-hat and a left-panned synth land together. 100%: the drums stay a wide front kit and the other instruments take the sides and rear (their centre lifted toward the front heights)."),
         p("pin_vocals", Stems, "Pin lead vocal", Kind::Bool, b(true), STEP, true, 2,
           "Pinned layers never move: no warp, width or elevation (Center still routes them)."),
         p("pin_bass", Stems, "Pin bass", Kind::Bool, b(true), STEP, true, 2, "The bass stem stays on the front pair."),
@@ -290,19 +292,26 @@ static SCHEMA: LazyLock<ParamSchema> = LazyLock::new(|| ParamSchema {
         p("mirror_mode", Mirror, "Mirror mode", Kind::Choice(MIRROR_MODES), c("decorrelated"), STEP, true, 1,
           "identical combs off-center; haas adds 8–20 ms; decorrelated (default); ambience-only."),
         p("accents", Mirror, "Accents", Kind::Bool, b(true), Interp::Step { lo: 0.3, hi: 0.75 }, true, 2,
-          "Element accents (stems going quiet/active, cymbal crashes) with stems; section accents need the structure analysis (Phase 3)."),
+          "Accent rules (list below): section accents (chorus, drop…) and analysis events; with stems also element accents (stems going quiet/active, cymbal crashes)."),
         p("accent_mode", Mirror, "Default accent mode", Kind::Choice(ACCENT_MODES), c("copy"), STEP, true, 2,
           "copy: add the lifted copy on top; move: take it away from where it was."),
         // ── Sections & motion (Phase 3) ───────────────────────────────────────────
         p("director_depth", Sections, "Director depth", num(0.0, 1.0, 0.01, Percent), n(0.4), L, false, 3,
-          "Scales per-section deltas (0 = static mix)."),
-        p("motion", Sections, "Motion", num(0.0, 1.0, 0.01, Percent), n(0.15), L, false, 3, "Depth of tempo-synced motion."),
-        p("transition_beats", Sections, "Transition length", num(1.0, 16.0, 1.0, Beats), n(4.0), L, true, 3, ""),
-        p("motion_drift", Sections, "Motion: drift", Kind::Bool, b(true), STEP, true, 3, ""),
-        p("motion_orbit", Sections, "Motion: orbit", Kind::Bool, b(true), STEP, true, 3, ""),
-        p("motion_fly_over", Sections, "Motion: fly-over", Kind::Bool, b(true), STEP, true, 3, ""),
-        p("motion_lift", Sections, "Motion: lift", Kind::Bool, b(true), STEP, true, 3, ""),
-        p("motion_bloom", Sections, "Motion: bloom", Kind::Bool, b(true), STEP, true, 3, ""),
+          "Scales the per-section deltas of presets/director.toml (chorus: more immersion and height, verse: less, …). 0 = a static mix. Edit a section on the timeline to override its deltas."),
+        p("motion", Sections, "Motion", num(0.0, 1.0, 0.01, Percent), n(0.15), L, false, 3,
+          "Depth of tempo-synced motion (drift, orbit, fly-over, lift, bloom), chosen per section by the Director. Pinned layers never move; scales with Immersion."),
+        p("transition_beats", Sections, "Transition length", num(1.0, 16.0, 1.0, Beats), n(4.0), L, true, 3,
+          "How long a section change glides; it lands on the section's first downbeat. Drops hit at the downbeat; pre-choruses, builds and outros ramp across the section."),
+        p("motion_drift", Sections, "Motion: drift", Kind::Bool, b(true), STEP, true, 3,
+          "Intro, breakdown, outro: moving parts wander a little (±25° × Motion, 8-bar period, each stem its own phase)."),
+        p("motion_orbit", Sections, "Motion: orbit", Kind::Bool, b(true), STEP, true, 3,
+          "Bridge (if fly-over is off): the featured instrument swings around the room."),
+        p("motion_fly_over", Sections, "Motion: fly-over", Kind::Bool, b(true), STEP, true, 3,
+          "Bridge: the featured instrument rises over the top toward the back and returns (8-bar period)."),
+        p("motion_lift", Sections, "Motion: lift", Kind::Bool, b(true), STEP, true, 3,
+          "Pre-chorus, build, solo: moving parts rise toward the heights and widen across the section."),
+        p("motion_bloom", Sections, "Motion: bloom", Kind::Bool, b(true), STEP, true, 3,
+          "Chorus, drop: moving parts open out and up on the first downbeat, then settle over two bars."),
         // ── Tone & dynamics (scene-bus remaster) ──────────────────────────────────
         p("tilt_db", Tone, "Tilt", num(-3.0, 3.0, 0.1, Db), n(0.0), L, true, 1, "Spectral tilt around 1 kHz."),
         p("bass_db", Tone, "Bass", num(-6.0, 6.0, 0.1, Db), n(0.0), L, true, 1, "Low shelf, 100 Hz."),

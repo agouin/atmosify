@@ -1,12 +1,16 @@
 # Atmosify: Design Document
 
-> **Status:** Draft v0.9, for iteration · **Date:** 2026-12-13
+> **Status:** Draft v0.13, for iteration · **Date:** 2026-12-17
 > **One-liner:** A Linux desktop app (Rust) that turns stereo songs into immersive, Atmos-style multichannel playback and masters. It analyzes the song's structure, splits it into layers and places those layers in 3D using tunable presets that range from *Max Faithful* to *Max Wow*.
 
 ### Changelog
 
 | Version | Changes |
 |---|---|
+| v0.13 | **Simple mode is the default view** (§14.2): the song, the Faithful ↔ Wow slider (the anchors' `at(t)`, snapping to the three anchors), a preview, *Make: Dolby Atmos (AWS) / 5.1.2-RH lossless / Both*, and one **Atmosify** button that waits for the stems before rendering into the **Atmosify folder** (`~/Music/atmosify` by default, configurable, shared with Advanced mode's export, which no longer defaults to next to the song). The existing view is **Advanced** (one click away, same state; anything changed there shows as *Custom* in Simple mode). Brought ahead of the snapshot fit (D12 revised): the slider ships on the hand-tuned anchors and the fit can re-tune them later. **Atmosify Player** (§14.4, `atmosify-player`): watches the music folder and lists each render when its provenance sidecar lands (export writes it last), grouped by song; bitstreams Atmos `.mp4`s to the AVR (with seek and pause now: `bitstream::play` takes a start offset), plays PCM renders as multichannel HDMI, and downmixes to the system default device. **Level match** (default on): PCM is turned down to where the AVR puts Atmos (dialnorm → ≈ −31 LUFS), so switching versions never jumps ~20 dB; with it off, a > 10 dB jump asks first. **HDMI handoff** between the apps (D22): the exclusive receiver PCM passes to whichever app presses play, and the holder pauses. `Track::display_name` no longer doubles an artist that the title tag already carries. **`tools/install.sh`** installs the GUI, the Player and the CLI per user (`~/.local`, menu entries): every run builds and swaps in the whole install, so only the newest version exists. |
+| v0.12 | **Phase 3 (structure-aware) built** (see `README.md`). **Analysis** (§7.6): SuperFlux-style onsets, chroma and MFCCs → tempo (onset autocorrelation comb, log-normal prior at 120 BPM) → Ellis DP beat tracker → downbeats by a Viterbi pass over the bar phase → bar-synchronous self-similarity, Foote novelty at 4 and 8 bars with a 4/8/16-bar phrase bonus → segment clustering → the §7.3 label heuristics (with stems, vocal activity is the strongest cue) → events (drop, build, hit, stop, vocal). Both local test songs come out at 128 BPM with regular bars; a 3:22 song analyses in under a second. **Director** (§9.5) is data, `presets/director.toml`: per-section knob deltas × *Director depth*, with glide / ramp / hit attacks that land on the downbeat. **Motion vocabulary** (drift, orbit, fly-over, lift, bloom) moves only unpinned parts, is slew-limited and scales with Immersion, so Immersion 0 still nulls (≈ −120 dB with Director and Motion at 100 %). Measured on a Max Wow render against the same render with Director 0: verse heights −2.5 dB, chorus heights +2.7 dB, breakdown ambience moved overhead. **Section accents** are live; *Chorus lift* now **moves** the vocal reverb up instead of copying it (no added reverb), and a new *Drop* accent moves the cymbals overhead. "Ambience ↑" in the §9.5 table moves ambience overhead (*ambience → heights*), it doesn't make it louder. **Timeline editor** (drag boundaries, relabel, split / merge / delete, per-section Director overrides), **import** (All-In-One, SongFormer-style JSON, Audacity labels), `atmosify analyze`, `render --analysis`; the edited structure is saved in projects and recorded in sidecars. New D19, D20. |
+| v0.11 | **After the first real-Atmos listen** (open question 9: V6A showed DD+/Atmos, front heights lit, "great"; Max Wow "pretty good", wants more separation and no added reverb). **Wrap fix:** azimuths warped past ±90° are compressed into the rear corners (±135°). At full warp, hard-left and hard-right parts used to meet behind the listener, both played by both surrounds; one slice channel even crossed to the other side (§9.4). Below ±90° nothing changes, so Balanced and Faithful are unaffected. **New knob *Stem spread*** (§12): at 100% the drums keep a wide front kit and the other instruments take the sides and rear, with their centre lifted to the front heights. **Max Wow retuned** (§9.2): ambience 100% (was 150%), Mirror 0 (was 30%, decorrelated copies), stem anchor 0 (was 10%), Stem spread 100%. **"Vocal entry: reverb up" accent off by default.** **Room-aware Atmos feed:** the `atmos` target renders the room's `atmos_layout`, 5.1.2-FH in the living room. A 5.1.4 feed put overhead-rear content on Ltr/Rtr, which the V6A folds onto the front heights; switch to 5.1.4 with the A6A. |
+| v0.10 | **Real Atmos export built** (§13.3, path B; Phase 5's AWS helper brought forward). `atmosify atmos setup/status/encode`, an `atmos` export target (CLI `render --layouts atmos`, GUI *Real Atmos (AWS)* with a cost confirmation), and native IEC 61937 bitstream playback (`atmosify play x.mp4`, GUI ▶ AVR). Verified on AWS: a 5.1.4 channel-ID feed lands exactly on its bed channels (heights fold into the 5.1 core at −3 dB); a 3:22 song renders → uploads 292 MB → encodes → downloads in 1:37, about $0.03. `CODING_MODE_5_1_4` takes the 16-slot input, and silent slots can share one silent WAV. **Finding:** MediaConvert sets dialnorm from the measured loudness (−7 dB for a −6.8 LUFS master), so the AVR plays it about 24 dB quieter than the same render as PCM. Atmos feeds therefore master *Match source* to −18 LUFS (D18). New D17: AWS through the CLI, not the SDK. |
 | v0.9 | **Phase 2 (stems) built** (see `README.md`). **S4 done on the CPU:** HTDemucs v4 (`htdemucs`, `htdemucs_ft`, `htdemucs_6s`) is exported locally from Meta's official safetensors to ONNX (network core only; STFT/iSTFT, segmenting, shifts and bag weighting ported to Rust and checked against PyTorch) and run with `ort` 2.0-rc.15 / ONNX Runtime 1.31. CPU: Draft 15× real time, High (ft bag, 2 shifts) 2.1×; CUDA wired up but not benchmarked (GPU busy). Wiener consistency with the residual as a source, *Separation character* blend, per-stem splits (§8.4, HPSS pads), pinning, stem anchor/spill, Discrete center, lifts, de-esser, instruments-only Mirror, element accents (stem activity, cymbal crashes), per-layer overrides, stem presets, GUI stems lane / models dialog / per-layer panel. Immersion 0 still nulls (≈ −120 dB with stems). Open question 7 resolved: Python only as a one-time model converter (D4 accepted). New D16: stems stay sum-preserving. |
 | v0.8 | **Phase 1 scaffold built** (see `README.md`): the five-crate workspace of §15.1, a DSP-only engine (PAE ambience + 7 pan-index direct slices + low/air bands, sum-preserving: Immersion 0 nulls at ≈ −140 dB), the parametric placement engine with every §12 knob + Classic Matrix, renderer/remaster/master, live 5.1.2-RH over `hw:1,7` (chmap set + readback verified with digital silence), export, QC, testgen, CLI, and the §14.1 Advanced-mode GUI (egui 0.38). Simplifications for now: one audio thread reading the in-memory render (no `rtrb` streamer), whole-song re-render on knob edits (~0.8 s / 4 min), spherical-head binaural instead of SOFA, no D-Bus reservation. |
 | v0.7 | **Real Atmos chosen; AWS MediaConvert is now a committed dependency** (§13.3, path B), not a deferred one. Built the first real Atmos file end-to-end — 16-channel pink-noise source → S3 → MediaConvert `EAC3_ATMOS` → `out/atmos-check.mp4` (`profile=Dolby Digital Plus + Dolby Atmos`). Created a private S3 bucket + scoped IAM role in the user's account. Free home-grown TrueHD writer (S6) parked. |
@@ -202,8 +206,8 @@ C) TV AS SOURCE / IAMF (DEFERRED, EXPERIMENTAL)
 | MKV bundle (one labeled track per layout) | ✅ | ✅ PC players (5.1.2-RH track) | 1 |
 | TrueHD+Atmos via our own writer (S6) | ✅ | 🔬 research. The V6A would render front heights | S6 |
 | Binaural stereo | ✅ | headphones | 1 |
-| DD+JOC via AWS (channel-based 5.1.4/7.1.4 first) | ❌ | ✅ AVR renders Atmos | 5 (earlier with an A6A) |
-| ADM BWF master + Atmosify Player (render-at-playback of saved masters) | ✅ | ✅ PC as source | 5 |
+| **DD+JOC via AWS** (`atmos`: a 5.1.4 feed; also 7.1.4 / 9.1.6) | ❌ | ✅ AVR renders Atmos; bitstreamed by `atmosify play` | ✅ built (v0.10) |
+| ADM BWF master + render-at-playback of saved masters | ✅ | ✅ PC as source | 5 (the Atmosify Player for finished renders is built, v0.13, §14.4) |
 | IAMF | ✅ | experimental | 5 |
 
 ---
@@ -303,6 +307,24 @@ Drops, builds, crash/impact hits (onsets in the high band of the drums stem), fi
 - **Editable in the GUI timeline.** Low-confidence items are shown hatched.
 - **Importable from external tools** (escape hatch).
 
+### 7.6 As built (v0.12, `crates/engine/src/analysis/`)
+- **Features** (`features.rs`), two STFT passes over the mono mix, normalised to −20 dBFS RMS:
+  - n = 2048, hop 512: SuperFlux-style onset strength (80 log mel bands, positive flux against a band-max-filtered frame two hops back), the same below 150 Hz (kick/bass), RMS, centroid, flatness, 13 MFCCs, stereo width;
+  - n = 8192, hop 2048: chroma (65 Hz–4.2 kHz).
+- **Rhythm** (`rhythm.rs`):
+  - Tempo: autocorrelation of the detrended onset envelope, a comb over 1, 2 and 4 beat periods, weighted by a log-normal prior at 120 BPM (0.9 octave).
+  - Beats: Ellis DP (tightness 100), weak edge beats trimmed, each beat refined to its onset peak.
+  - Downbeats (4/4): Viterbi over the bar position. Beat 1 is rewarded for kicks (low minus high onsets), chroma change and level rises. A phase switch costs about 8 bars of evidence; with a cheaper switch, four-on-the-floor passages flipped the bar phase.
+- **Structure** (`structure.rs`):
+  - Bars are the unit. The self-similarity is a product of RBF kernels over chroma, MFCCs, level/brightness/onset density and stem activity, each scaled by its median distance.
+  - Novelty is Foote at 4 and 8 bars, plus level and stem-activity changes. Peaks on the phrase grid get a bonus, then greedy picking (≥ 4 bars and ≥ 6 s apart, one boundary per 12 s at most).
+  - Clusters: best-aligned diagonal and mean similarity, average linkage at 0.65.
+  - Labels: §7.3 heuristics (code comments). The leading instrumental run is the intro. Before the first chorus/drop there is no bridge or solo. Same-label neighbours merge.
+- **Events** (`events.rs`): drop / build at those sections, hits (strong downbeat onset + ≥ 4 dB jump), stops (≥ 20 dB under the median for 0.12–3 s), vocal phrase starts (stems). The drum stem's crashes stay with the stems.
+- **When:** at load (DSP-only), and again when stems arrive (with stem activity). It is fast (features < 1 s for 3:22), so nothing is cached on disk.
+- **Import** (`import.rs`): Atmosify JSON, All-In-One JSON (`bpm`, `beats`, `downbeats`, `segments`), SongFormer-style segment lists, Audacity label tracks. Imported sections replace ours; imported beats too, when the file has them. Neural analysers stay external (D20).
+- **Known limits:** 4/4 and a steady tempo; labels are heuristics (confidence shown, hatched below 50 %). On the two local EDM songs the boundaries are plausible and the loud parts cluster together. The labels need your ears (open question 10).
+
 ---
 
 ## 8. Decomposition: "how to split it up"
@@ -401,10 +423,11 @@ Initial guesses, to be tuned by listening:
 | Surround level | −6 dB | −3 dB | 0 dB |
 | Height level | −9 dB | −4 dB | 0 dB |
 | Height air | 10% | 30% | 60% |
-| Ambience | 80% | 110% | 150% |
+| Ambience | 80% | 110% | 100% (v0.11: was 150%; no added reverb) |
 | Ambience → heights share | 25% | 40% | 60% |
-| Stem anchor | 100% (stems don't move) | 40% | 10% |
-| Mirror | 0 | 15% (decorrelated) | 30% (decorrelated) |
+| Stem anchor | 100% (stems don't move) | 40% | 0 (v0.11: was 10%) |
+| Stem spread | 0 | 0 | 100% (v0.11: drums in front, other instruments around) |
+| Mirror | 0 | 15% (decorrelated) | 0 (v0.11: was 30% decorrelated) |
 | Director depth | 0 | 40% | 100% |
 | Motion | 0 | 15% | 70% |
 | Accents | off | on (chorus lifts) | on (all triggers) |
@@ -433,7 +456,8 @@ Initial guesses, to be tuned by listening:
 | Manual | You place every layer in the room view | per-layer overrides | any | any | your call |
 
 ### 9.4 Mechanics behind the presets
-- **Azimuth warp.** A direct component's original angle θ ∈ ±30° maps to ±(30° + warp × 150°). Left-right order is preserved: hard-panned parts wrap to the sides and rear, and center parts stay put. Lead vocal, kick, snare and bass are **pinned** when stems exist.
+- **Azimuth warp.** A direct component's original angle θ ∈ ±30° maps to ±(30° + warp × 140°). Past the side walls (±90°) the wrap is compressed into the rear corners (±135°), and nothing crosses ±180°. Left-right order is preserved: hard-panned parts wrap to the sides and rear corners and never meet behind the listener (fixed in v0.11), and center parts stay put. Lead vocal, kick, snare and bass are **pinned** when stems exist.
+- **Stem spread** (v0.11). Without it, every moved stem wraps the same way, so a left-panned hi-hat and a left-panned synth land in the same place. As it rises, the drums narrow toward the front stage (a wide kit, ±front width/2), and the other instrument stems move out of that zone: their stage starts at ±front width/2 and runs to the rear corners. Their centre content rises toward the front heights, above the vocal and the kit in C.
 - **Ambience distribution.** Ambience is split between surrounds and heights by *ambience→heights share*, decorrelated (*envelopment*) and delayed (*precedence*). Height feeds are high-passed (room profile).
 - **Lifts.** Stem-specific sends to the heights: vocal reverb, cymbals, pads, "air" band. This is where front heights earn their keep.
 - **Center modes.** Phantom (nothing to C), Subtle (a share of ψ≈0 bins), Focused, Discrete (the vocal stem goes fully to C).
@@ -489,6 +513,21 @@ release_beats = 1
 - Pinned layers never move.
 - Motion is tempo-synced and slew-limited.
 - Motion vocabulary: `static`, `drift`, `orbit`, `fly_over`, `lift`, `bloom`.
+
+**As built (v0.12, `crates/engine/src/director.rs`, `presets/director.toml`):**
+- **Rules are data.** Per label: knob deltas at 100 % depth, preferred motion kinds (the first enabled one wins) and an attack. The timeline can override any delta, the motion, or switch the Director off for one section.
+- **Null-safe deltas.** Every delta is added to the knob and clamped to its range. `immersion` is scaled by the base Immersion up to 50 %, so Immersion 0 stays the original. Every other delta acts through paths that already scale with Immersion.
+- **Table as tuned** (deltas at 100 %): intro +0.1 immersion, ambience → heights +20 %, drift; verse −0.15, −2 dB heights; pre-chorus / build +0.15, +1.5 / +2 dB, lift, ramp; chorus +0.3, +3 dB, bloom; bridge +0.1, fly-over (else orbit); solo +0.1, +1 dB, lift; breakdown −0.1, ambience ↑ 20 %, drift; drop +0.5, +4 dB, bloom, hit; outro +0.1, ambience ↑ 30 %, elevation +0.15, drift, ramp. **"Ambience ↑" moves ambience overhead; it never raises the ambience level** (v0.11 feedback).
+- **Mechanism.** The static engine builds one scene per distinct section state (5 ms). Objects are matched by name. Between static states the renderer's block glide does the crossfade. Where motion runs, the blend is sampled every ⅛ beat, clamped to 40–120 ms (positions linear in the room, gains linear in amplitude).
+- **Attacks.** *glide* over *Transition length*, ending on the section's first downbeat; *ramp* across the section; *hit* in 20 ms at the downbeat. Sections under 2 bars keep the state before them.
+- **Motion** (8-bar periods, slew ≤ 2.5 room units/s, excursion × Motion × the section's Immersion):
+  - drift ±25° with a slight rise, its own phase per stem;
+  - orbit: the featured instrument swings ±min(180°, 300° × k);
+  - fly-over: the featured instrument goes up over the top toward the back and returns;
+  - lift: up to 80 % of the way to the heights and 30 % wider across the section;
+  - bloom: 40 % wider and up on the downbeat, settling to 25 % over 1.5 bars.
+- **Who moves.** Only direct sound, pads and air of unpinned stems with no position override. Never the low band, ambience, mirror, anchor spill, residual or LFE. The featured instrument is the most active instrument stem other than drums in that section; DSP-only, the outer slices.
+- **Cost:** ~60k automation blocks at Max Wow on a 3:22 song add about 90 ms to a 430 ms render.
 
 ### 9.6 Path to a single Faithful ↔ Wow slider (Phase 4)
 1. **Interpolation model.** `CharacterAnchors::at(t)` maps t ∈ [0, 1] to a full parameter set:
@@ -613,6 +652,7 @@ Defaults are the **Balanced** anchor. Each group can be collapsed in the GUI. Ev
 | Knob | Range | Default |
 |---|---|---|
 | Use stems | on/off | on when available |
+| Stem spread (v0.11: drums front, other instruments sides/rear) | 0–100% | 0 |
 | Stem anchor | 0–100% | 40% |
 | Pinned layers | list | lead vocal, bass, kick, snare |
 | Lifts: vocal reverb / cymbals / pads → heights | 0–100% each | 40 / 30 / 30% |
@@ -649,7 +689,7 @@ Defaults are the **Balanced** anchor. Each group can be collapsed in the GUI. Ev
 
 ## 13. Export and quality settings
 
-- **Layouts:** a checklist (2.0, 5.1, 7.1, 5.1.2-RH, 5.1.2-FH, 5.1.2, 5.1.4, 7.1.4, 9.1.6, binaural). The deferred deliverables (DD+JOC via AWS, ADM, IAMF) are added in Phase 5.
+- **Layouts:** a checklist (2.0, 5.1, 7.1, 5.1.2-RH, 5.1.2-FH, 5.1.2, 5.1.4, 7.1.4, 9.1.6, binaural). Plus **Real Atmos (AWS)**: the `atmos` target, built in v0.10 (§13.3). The other deferred deliverables (ADM, IAMF) come in Phase 5.
 - **Quality:** 48 kHz (default) / 96 / source; 24-bit (default) / 32-float / 16 (dithered); FLAC compression level.
 - **Container rules** (automatic): FLAC for ≤ 8 channels; WAV/RF64 (or WavPack, *verify*) for > 8; an **MKV bundle** for several layouts in one file.
 - **Naming:** `Artist - Title [5.1.2-RH].flac` (a standard 7.1 FLAC whose backs are the rear heights), `… [7.1.4].wav`, `… [Immersive].mka`. Tags and cover art are carried over.
@@ -668,7 +708,14 @@ Validated end-to-end on 2026-12-13 (the pink-noise channel-ID file in `out/atmos
 - **Playback:** download the `.mp4`, bitstream its E-AC-3 track over HDMI as IEC 61937 (`tools/dd-check.sh play file.mp4`). The V6A shows "Dolby Atmos" and renders the heights to the 500SA IIs. 5.1.2-FH on the V6A; all four heights on an A6A. **Confirmed on hardware 2026-12-13:** front-height objects hit the front heights; rear-height objects fold onto the front heights (the renderer adapts to the layout). So we can keep rendering a full 5.1.4 object feed and let the AVR fold — no per-AVR variant needed, and A6A-ready.
 - **Which coding mode:** render the user's **5.1.4** object feed and encode `CODING_MODE_5_1_4` (10 channels, smaller/cheaper than 9.1.6, and the renderer still adapts down to 5.1.2 on the V6A). The channel-ID test used 9.1.6 only to exercise every selector slot.
 - **AWS resources** (persist in the account for reuse): a private S3 bucket (`atmosify-atmos-*`) and an IAM role `atmosify-mediaconvert-role` whose inline policy is scoped to that one bucket. Endpoint is the regional `mediaconvert.<region>.amazonaws.com`.
-- **App integration (Phase 5, brought forward):** `aws-sdk-rust` (S3 + MediaConvert) or shell out to the AWS CLI. Credentials come from the user's own AWS config/SSO — **never embedded, never logged**. The job is: write channel WAVs → upload → `create-job` → poll → download → store next to the render with its provenance sidecar. Show the user a cost estimate (billed per output-minute, the Dolby Audio add-on multiplier) before submitting, and make the bucket/role one-time setup explicit and revocable.
+- **App integration (built, v0.10):** `crates/engine/src/atmos.rs` drives the **AWS CLI** as a subprocess (D17). Credentials, profiles and SSO stay the CLI's business; nothing is embedded or logged.
+  - **One-time setup:** `atmosify atmos setup` finds the `atmosify-atmos-*` bucket and the `atmosify-mediaconvert-role`. With `--create` it makes them: a private bucket with public access blocked and a 7-day expiry on `jobs/`, and a role whose inline policy covers that bucket only. It writes `~/.config/atmosify/atmos.toml` (names, region, bitrate, the price per minute used for estimates). `atmosify atmos status` checks credentials, bucket and role, counts leftovers, and prints the commands that revoke the setup.
+  - **A job:** render the feed → 16 mono 24-bit WAVs in the selector order. `atmos` renders the room profile's `atmos_layout`: the speakers the AVR lights from a bitstream (living room: **5.1.2-FH**, wall heights → the Ltf/Rtf slots). A 5.1.4 feed would put overhead-rear content on Ltr/Rtr, which the V6A folds onto the front heights (S7), blurring front against back; set it to 5.1.4 with the A6A. `atmos-5.1.4`, `atmos-7.1.4` and `atmos-9.1.6` pick a fixed feed. Digitally silent slots, including LFE when it's off, point at one shared `silence.wav`. The coding mode is the smallest one whose bed covers the layout, so 5.1.2-RH/-FH files also encode as `5_1_4`.
+  - **Upload and encode:** files go to `s3://…/jobs/<blake3 of the feed>/src/`; keys never carry the song's name. Then `create-job` and a poll on `get-job` (percent complete; cancel calls `cancel-job`). Download `jobs/<key>/out/atmos.mp4` → `… [Atmos 5.1.4].mp4`, and verify that ffprobe reports `Dolby Digital Plus + Dolby Atmos`. Delete the job's S3 objects (`keep_remote = true` keeps them, and an identical feed then reuses the output). The provenance sidecar gains an `atmos` block: coding mode, bitrate, job id, region, billed seconds and the estimate.
+  - **Cost:** the estimate is shown and confirmed before anything is uploaded (CLI prompt or `--yes`; a GUI dialog). The default rate is $0.0097 per output minute (Professional tier, audio-only 0.39× + Dolby audio 0.42× of $0.012), with a 10 s minimum. That is an upper bound; the AWS bill is authoritative.
+  - **`atmosify atmos encode FILE.wav`** encodes an existing multichannel export. Its layout comes from the sidecar, else from the channel count.
+- **Loudness (D18):** MediaConvert normalizes Atmos outputs by **metadata**: the audio is untouched (the decoded core measured −6.8 LUFS in and out), and **dialnorm** is set from the measured BS.1770-4 loudness. Every Dolby decoder plays the stream so that dialnorm sits at −31 dBFS. A loud master is therefore only turned down (by 24 dB at −6.8 LUFS) and loses dynamics to the limiter for nothing. Atmos feeds master *Match source* to **−18 LUFS**, Dolby's music delivery level (dialnorm −18, true peak −7.9 dBTP on the test song, no limiting). An explicit −14 LUFS / Custom target is kept. Consequence for listening: Atmos plays much quieter than the live PCM path at the same AVR volume, so turn back down before switching.
+- **Playback in the app (built, v0.10):** `crates/engine/src/bitstream.rs` is the native version of `tools/dd-check.sh play`. ffmpeg's `spdif` muxer packs the bursts. They go to the receiver's `hdmi:CARD=…,DEV=…` alias (found by the ELD name in the ALSA hints, else by device order), with channel status `AES0=0x06 AES1=0x82 AES3=<fs>`: E-AC-3 at 2 ch × 192 kHz, TrueHD as 8 ch × 192 kHz MAT/HBR, AC-3 at 48 kHz. 0.5 s of IEC 61937 stuffing goes first so the AVR locks before the first burst. `atmosify play x.mp4` and the GUI's ▶ AVR use it; the GUI closes its live player first, because both need the same PCM.
 - **Privacy:** object keys and file names must not carry personal data; use generic names (`atmos-check`, track hashes), not the user's identity.
 
 ---
@@ -719,13 +766,53 @@ Validated end-to-end on 2026-12-13 (the pink-noise channel-ID file in `out/atmos
 - Knob changes re-render the region around the playhead within about 200 ms.
 - Keyboard: `Space` play/pause, `A`/`B` switch, `S` solo the hovered speaker, `P` snapshot.
 
-### 14.2 Later: Simple mode (Phase 4, shaped by your snapshots)
+### 14.2 Simple mode (v0.13, the default)
 ```
-  Faithful ├────────────────●────────────────┤ Wow      Height [−4 dB]  Ambience [110%]   [Advanced ▸]
+┌ Atmosify │ Atmosify folder [📁 ~/Music/atmosify] ───────────────────────── [▶ Player] [Advanced ▸] ┐
+│  Bad Computer - Can't Heal You                                               [Change song…]   │
+│  MP3 44.1k 320 kb/s · 3:22  ⚠ lossy source   ✓ stems: drums · bass · other · vocals · 128 BPM │
+│  │ Verse      │Pre│ Chorus      │ Breakdown  │Pre│ Chorus       │                               │
+│  ▁▂▃▅▆▇█▇▆▅▃▂▁▂▃▅▆▇█▇▆▅▃▂▁▂▃▅▆▇█▇▆▅▃▂▁▂▃▅▆▇█▇▆▅▃▂▁   (click: seek)                           │
+│  ▶ 1:10 / 3:22  [Original] [Atmosified]                         preview on [HDMI 5.1.2-RH ▾]  │
+├──────────────────────────────────────────────────────────────────────────────────────────────┤
+│  How immersive?                                                                   Max Wow     │
+│  Faithful ├────────────────────────────────────────────────────────────●┤ Wow                 │
+│  Inside the band: drums in front, the other instruments around you, …                        │
+│  Immersion 100% · heights +0 dB · … · motion 70% · stems High                                 │
+├──────────────────────────────────────────────────────────────────────────────────────────────┤
+│  Make [● Dolby Atmos (AWS)] [5.1.2-RH lossless] [Both]   ≈ $0.03 · saves to ~/Music/atmosify  │
+│                              [ ✦ Atmosify  ≈ $0.03 ]                                          │
+│                  ✓ Bad Computer - Can't Heal You [Atmos 5.1.2-FH].mp4 · Ready in the Player   │
+└ ● Receiver S90H on hw:1,7 · ● AWS Atmos ready · preview 5.1.2-RH −7.8 LUFS ───────────────────┘
 ```
+- **One slider:** `CharacterAnchors::at(t)` sets every knob; it snaps to Max Faithful, Balanced and Max Wow (at an anchor the preset *is* that anchor, so Advanced shows it unmodified). The position persists; first run starts at Max Wow, the in-room favourite so far.
+- **Advanced is the same app state.** Anything changed there (knobs, per-layer, structure, accents) shows as *Custom (Advanced)*, with *Back to the slider*.
+- **Atmosify** renders the choice into the **Atmosify folder** (24-bit FLAC for PCM). It is one setting for both modes (`~/Music/atmosify` by default; Advanced's export *Folder…* changes the same one, and only a loaded project's own folder overrides it), and it's the folder the Player watches. If the stems are still separating it waits for them (it used to render DSP-only; Advanced's Render waits too). The AWS cost estimate sits on the button; the confirmation dialog can be told not to ask again.
+- The live preview is the Advanced engine (same render, A/B, outputs). The fitted Simple mode of §9.6 (slider + the 2–3 knobs the journal shows you touch) replaces the hand-tuned anchors when the snapshots are in.
 
 ### 14.3 Later: couch mode
-The PC → V6A → S90H chain makes the TV a display. A large-type, remote/gamepad-friendly view could control playback from the sofa.
+The PC → V6A → S90H chain makes the TV a display. A large-type, remote/gamepad-friendly view could control playback from the sofa (the Player of §14.4 is the natural base).
+
+### 14.4 Atmosify Player (v0.13)
+A second, small app (`atmosify-player [folder]`, also *▶ Player* in Simple mode) that plays what Atmosify made. Its folder is configurable too and also defaults to `~/Music/atmosify` (▶ Player opens it on the GUI's folder): a render appears in it the moment it finishes.
+```
+┌ Atmosify Player │ [📁 ~/Music/atmosify] watching · 2 songs · 1 new ─ Output [AVR (auto) · S90H on hw:1,7 ▾] ⟳ ┐
+│ ▶ Bad Computer - Can't Heal You  NEW                         [Atmos 5.1.2-FH] [5.1.2-RH] [Stereo]      │
+│   Max Wow · 3:22 · just now                                                                            │
+│   Bad Computer - New Dawn                                                         [Atmos 5.1.2-FH]      │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ ⏮ (▶) ⏭  1:12 ━━━━━━━━━●━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 3:22                                            │
+│ Bad Computer - Can't Heal You · Atmos 5.1.2-FH                              ☑ Match levels  ☑ Continue │
+│ eac3 (Dolby Digital Plus + Dolby Atmos) · hdmi:CARD=NVidia,DEV=1 … · expect “Dolby Atmos” on the AVR   │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+- **Library** (`engine::library`): a render is its provenance sidecar plus the media file next to it. Export writes the sidecar last, so a sidecar means *finished*: no partial files are ever listed. The folder (recursively, hidden folders skipped) is polled every second; directories whose mtime hasn't changed aren't re-read, so a poll is one `stat` per directory. Renders of the same input (`input_hash`) group into one song; versions sort Atmos → multichannel → stereo → binaural. New renders get a *NEW* badge, a toast, and the selection (nothing plays by itself).
+- **Output** (device list: the receiver found by its ELD, each connected HDMI PCM, the system default):
+  - Dolby (`.mp4` DD+JOC, AC-3, TrueHD) on HDMI → IEC 61937 bitstream; the AVR decodes and renders it. Pause stops the stream; resume and seek restart ffmpeg at the position (`-ss`, then codec-frame copy into the `spdif` muxer; verified exact).
+  - PCM on HDMI → the sidecar's layout (5.1.2-RH: a standard 7.1 file) with its channel map, exclusive, as the live path (§11.1).
+  - Anything on the system default → ffmpeg's stereo downmix (an Atmos file plays its 5.1 bed).
+- **Levels:** the AVR plays an Atmos file at its dialnorm. MediaConvert sets that from the measured loudness, so the file comes out near −31 LUFS whatever its master, about 20 dB below a −9 LUFS PCM render at the same volume. *Match levels* (default on) turns PCM down to −31 LUFS (attenuation only; bitstreams can't be touched and are already there). Off, PCM is bit-perfect, and a version more than 10 dB louder than the last one asks first.
+- **Handoff (D22):** the GUI's live preview and the Player both need the receiver's exclusive PCM. Pressing play in one while the other holds it leaves a request in `$XDG_RUNTIME_DIR`; the holder's watcher thread pauses and lets go within ~0.4 s (it works while that window is minimised), and the asker retries for 3 s. Something else holding the device (PipeWire) gets the usual busy error.
 
 ---
 
@@ -901,7 +988,7 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 | **S7** | **DD+ Atmos via AWS MediaConvert** → IEC 61937 passthrough → V6A renders front heights | ✅ **confirmed on hardware 2026-12-13**. V6A displayed **DD+/Atmos**; Top Front objects played from the front-height 500SA IIs; Top Rear objects correctly **folded onto the front heights** (object render adapts to the 5.1.2 layout — same file lights all 4 heights on an A6A unchanged). Full stereo→Atmos→heights chain works. **Committed dependency** (§13.3) |
 | **S6** | **TrueHD+Atmos, free route**: does the V6A enforce the Evolution-frame HMAC? | **active (v0.6)**. T0 ✅ Linux side; T0–T2 below; needs a TrueHD Atmos track you own |
 | S4 | HTDemucs/RoFormer via `ort` + CUDA on the 5090: speed and quality | ✅ **HTDemucs done on the CPU (v0.9)**: matches PyTorch; Draft 15×, High 2.1× real time on 48 threads. CUDA path built, benchmark pending (GPU held by another app). RoFormer not started |
-| S3 | AWS MediaConvert DD+JOC → AVR renders Atmos | deferred. Run late in Phase 3, so it's ready when the A6A arrives (a few months out) |
+| S3 | AWS MediaConvert DD+JOC → AVR renders Atmos | ✅ superseded by S7 (hardware) and the v0.10 app integration (§13.3) |
 | S2 | What does the S90H's USB player send over eARC? | deferred (the PC is the source) |
 | S5 | IAMF on the S90H | deferred |
 
@@ -944,18 +1031,19 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 - Presets: Stage, In the Band, Vocal Spotlight, Dome, Mirror + element accents. ✅ (element accents: stem activity and cymbal crashes, `presets/accents.toml`)
 - Per-layer panel, room view, snapshots + journal. ✅ (gain, mute/solo, size, decorrelation, delay, HPF/LPF, anchor, position/width; 4-band EQ, compressor and reverb send not yet)
 
-**Phase 3: Structure-aware**
-- Beats/bars/sections, events, timeline editor.
-- Director depth, motion vocabulary, section-triggered accents.
-- External analysis JSON import.
+**Phase 3: Structure-aware** — ✅ **built (v0.12)**; labels and motion need the in-room listen
+- Beats/bars/sections, events, timeline editor. ✅ (DSP baseline §7.6; drag/relabel/split/merge/delete, per-section Director overrides)
+- Director depth, motion vocabulary, section-triggered accents. ✅ (`presets/director.toml`; chorus lift moves, drop accent added)
+- External analysis JSON import. ✅ (All-In-One, SongFormer-style, Audacity labels, own JSON; `render --analysis`)
+- Not yet: neural beat/structure models in-process (only via import, D20); painted-range accents; meters other than 4/4.
 
-**Phase 4: Simplify**
+**Phase 4: Simplify** — Simple mode ✅ **shipped as the default (v0.13)** on the hand-tuned anchors
 - Fit the anchors and curves from snapshots and the journal (§9.6).
-- Ship Simple mode (slider + 2–3 knobs). Advanced mode stays.
+- Ship Simple mode (slider + 2–3 knobs). Advanced mode stays. ✅ slider-only (§14.2); the 2–3 knobs wait for the journal.
 
 **Phase 5: Deliverables** *(moves ahead of Phases 3–4 if you buy the A6A)*
-- AWS DD+JOC helper (channel-based 5.1.4/7.1.4 first, then ADM objects).
-- ADM BWF writer + Atmosify Player.
+- AWS DD+JOC helper: ✅ **channel-based 5.1.4 / 7.1.4 / 9.1.6 built (v0.10)**, ahead of Phases 3–4. Still to come: object-based input (ADM) for MediaConvert.
+- ADM BWF writer + render-at-playback. The Atmosify Player for finished renders: ✅ **built (v0.13, §14.4)**.
 - IAMF.
 
 **Phase 6: Go wild** (§19).
@@ -1021,6 +1109,8 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 6. **Headphones** for development? That decides how early binaural matters.
 7. ~~**Python** as an *optional* offline helper~~ ✅ **Resolved v0.9:** yes, as a one-time converter only (`tools/export-demucs-onnx.py` makes the ONNX models); never at runtime. SongFormer/All-In-One JSON import can follow the same rule in Phase 3.
 8. **Couch mode:** do you want to drive Atmosify from the TV, or is the desk fine?
+9. ✅ **Real Atmos by ear (resolved 2026-12-13):** the Max Wow `[Atmos 5.1.4].mp4` of a song played through `atmosify play`: the V6A showed **DD+/Atmos**, the front heights played and the rear heights stayed silent (as expected for a bitstream). Verdict: "great". Max Wow was "pretty good", but the user wants **more separation** and **no added reverb** (→ v0.11 changes).
+10. **Section labels and motion by ear:** do the automatic sections match what you hear on your reference tracks (hatched = unsure), and is Max Wow's motion (orbit/fly-over up to ±180° in bridges, bloom on choruses) exciting or distracting? Balanced runs Director 40 % / Motion 15 %.
 
 ### Decisions
 
@@ -1032,16 +1122,22 @@ Run-2 command, for reference: `tools/s1-speaker-check.sh sweep`. It tries 0x2F a
 | D4 | NN via `ort` + CUDA; models downloaded by the user, never bundled. As built: official weights → ONNX locally, sha256-pinned; CPU session pool, CUDA when the GPU is free | **accepted** (v0.9) |
 | D5 | GUI in egui/eframe; the CLI shares the engine | proposed |
 | D6 | Sum-preserving decomposition; Immersion = departure from identity | proposed |
-| D7 | Atmos bitstreams only via external encoders; deferred | **accepted** (v0.2) |
+| D7 | Atmos bitstreams only via external encoders. As built: AWS MediaConvert, the licensed Dolby encoder (§13.3) | **accepted** (v0.2; built v0.10) |
 | D8 | Live playback opens the **ALSA hw device directly** and sets the channel map itself. On the V6A that map is 7.1 / CA 0x13 (`5.1.2-RH`); `TFL/TFR` / 0x2F stays available for AVRs that accept it | **accepted** (v0.4) |
 | D9 | Presets/anchors in TOML; analysis/project in JSON/TOML | proposed |
 | D10 | One parametric placement engine; "strategies" are presets (+ Classic Matrix as a reference engine) | proposed |
 | D11 | Character anchors (Max Faithful / Balanced / Max Wow); Balanced is the default | **accepted** (v0.2) |
-| D12 | Advanced mode (every knob) first; Simple mode distilled later from snapshots and the journal | **accepted** (v0.2) |
+| D12 | Advanced mode (every knob) first; Simple mode distilled later from snapshots and the journal. Revised v0.13: Simple mode ships now as the default view on the hand-tuned anchors; the snapshot fit re-tunes them later | **accepted** (v0.2, revised v0.13) |
 | D13 | Room profiles drive rendering. Living-room live layout = **`5.1.2-RH`** (rear heights ±140°, +35°, carried as 7.1 PCM); `5.1.2-FH` (±35°, +35°) is the Atmos-bitstream layout | **accepted** (v0.4) |
 | D15 | Pursue S6 (TrueHD+Atmos writer) as a staged research track, parallel to Phase 1, personal use only | proposed |
 | D14 | Linux channel naming: HDMI front heights are `TFL/TFR` end to end (files, engine, ALSA); never ALSA `FLH/FRH` | **accepted** (v0.3) |
 | D16 | Stems stay sum-preserving: Wiener masks include the raw residual as a source; the residual (mix − Σ stems) is always placed at the front pair | **accepted** (v0.9) |
+| D17 | Real Atmos drives AWS through the **AWS CLI** (subprocess, like ffmpeg), not `aws-sdk-rust`. No async runtime or SDK dependency tree, and the user's CLI auth (profiles, SSO) works as it is. Job: 16 mono WAVs, the content-hash key, cleanup after download | **accepted** (v0.10) |
+| D18 | Atmos feeds master *Match source* to −18 LUFS: Dolby decoders normalize playback to dialnorm, so a louder master only costs dynamics | **accepted** (v0.10) |
+| D19 | The Director is data (`presets/director.toml`): additive knob deltas × depth, `immersion` scaled by the base Immersion so Immersion 0 still nulls; the engine merges one static scene per section state into automation, so every knob and preset works under it unchanged | proposed (v0.12) |
+| D20 | Structure analysis is a Rust DSP baseline at runtime; neural analysers (All-In-One, SongFormer, Beat This!) stay external and come in through import, like the D4 rule for Python (one-time / offline only) | proposed (v0.12) |
+| D21 | The Player is a separate app that finds renders by their provenance sidecars (written last, so a sidecar = finished) by polling the folder, not inotify: no extra dependency, and it works on any filesystem | **accepted** (v0.13) |
+| D22 | One exclusive HDMI PCM, two apps: a busy opener leaves a request file (pid + time) in the runtime dir; holders watch for one newer than their claim on their own thread and let go. Volume stays on the AVR, apart from the Player's optional attenuation-only level match | **accepted** (v0.13) |
 
 ---
 

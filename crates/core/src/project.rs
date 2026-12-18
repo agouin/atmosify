@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::accents::Accent;
+use crate::analysis::{Analysis, Section};
 use crate::overrides::Overrides;
 use crate::params::ParamValues;
 
@@ -46,6 +47,10 @@ pub struct Project {
     /// Accent rules; `None` = the built-in set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accents: Option<Vec<Accent>>,
+    /// The structure analysis as edited on the timeline or imported (sections with their
+    /// Director overrides, beats, downbeats); `None` = analyse the song again on open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<Analysis>,
 }
 
 impl Project {
@@ -90,6 +95,39 @@ pub struct Provenance {
     pub separation: Option<String>,
     #[serde(default, skip_serializing_if = "Overrides::is_empty")]
     pub layers: Overrides,
+    /// Real Dolby Atmos encode (AWS MediaConvert, §13.3), for `.mp4` deliverables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atmos: Option<AtmosEncode>,
+    /// Where the sections came from (`dsp`, `stems`, `import:…`, + edited), the tempo and the
+    /// sections that drove the Director.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<Structure>,
+}
+
+/// The structure behind a render (provenance).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Structure {
+    pub source: String,
+    pub edited: bool,
+    pub tempo_bpm: Option<f32>,
+    pub sections: Vec<Section>,
+}
+
+/// How a real Atmos deliverable was encoded (provenance of the licensed-encoder step).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AtmosEncode {
+    pub encoder: String,
+    /// `CODING_MODE_5_1_4` etc.
+    pub coding_mode: String,
+    pub bitrate_kbps: u32,
+    pub job_id: String,
+    pub region: String,
+    /// ffprobe's profile of the delivered stream (`Dolby Digital Plus + Dolby Atmos`).
+    pub stream_profile: String,
+    /// Output duration MediaConvert reports (what it bills, 10 s minimum).
+    pub billed_seconds: f64,
+    /// The estimate shown before submitting; the AWS bill is authoritative.
+    pub estimated_usd: f64,
 }
 
 #[cfg(test)]
@@ -106,6 +144,13 @@ mod tests {
         v.anchor = Some(0.25);
         let mut accents = crate::accents::builtin();
         accents[0].enabled = false;
+        let mut analysis = Analysis { duration_s: 30.0, tempo_bpm: Some(128.0), beats: vec![0.0, 0.47, 0.94], downbeats: vec![0.0], source: "dsp".into(), ..Default::default() };
+        let mut chorus = Section::new(10.0, 30.0, crate::analysis::SectionLabel::Chorus);
+        chorus.cluster = Some('B');
+        chorus.director.delta.insert("height_level".into(), 1.0);
+        chorus.director.motion = Some("orbit".into());
+        analysis.sections = vec![Section::new(0.0, 10.0, crate::analysis::SectionLabel::Verse), chorus];
+        analysis.edited = true;
         let p = Project {
             input: "song.flac".into(),
             input_hash: "abc".into(),
@@ -115,12 +160,13 @@ mod tests {
             export: ExportSettings::default(),
             layers,
             accents: Some(accents),
+            analysis: Some(analysis),
         };
         let s = toml::to_string_pretty(&p).unwrap();
         let back: Project = toml::from_str(&s).unwrap();
         assert_eq!(back, p);
         // Old project files (no layers/accents) still load.
         let old: Project = toml::from_str("input = \"a.flac\"\npreset = \"balanced\"\n").unwrap();
-        assert!(old.layers.is_empty() && old.accents.is_none());
+        assert!(old.layers.is_empty() && old.accents.is_none() && old.analysis.is_none());
     }
 }

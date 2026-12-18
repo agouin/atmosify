@@ -142,3 +142,57 @@ pub struct Scene {
     pub len: u64,
     pub objects: Vec<AudioObject>,
 }
+
+impl AudioObject {
+    /// Index of the block playing at sample `t` (the last one starting at or before it).
+    pub fn block_index_at(&self, t: u64) -> usize {
+        self.blocks.partition_point(|b| b.start <= t).saturating_sub(1)
+    }
+
+    /// Position at sample `t`, following the glide into each block (for the room view).
+    pub fn pos_at(&self, t: u64) -> Vec3 {
+        let i = self.block_index_at(t);
+        let Some(b) = self.blocks.get(i) else { return Vec3::default() };
+        if i > 0 && b.interp > 0 && t < b.start + b.interp {
+            let u = (t - b.start) as f32 / b.interp as f32;
+            return self.blocks[i - 1].pos.lerp(b.pos, u);
+        }
+        b.pos
+    }
+
+    /// Gain (dB) at sample `t`, gliding linearly in amplitude like the renderer.
+    pub fn gain_db_at(&self, t: u64) -> f32 {
+        let i = self.block_index_at(t);
+        let Some(b) = self.blocks.get(i) else { return -240.0 };
+        if i > 0 && b.interp > 0 && t < b.start + b.interp {
+            let u = (t - b.start) as f32 / b.interp as f32;
+            let (a, z) = (crate::geom::db_to_lin(self.blocks[i - 1].gain_db), crate::geom::db_to_lin(b.gain_db));
+            return crate::geom::lin_to_db(a + (z - a) * u);
+        }
+        b.gain_db
+    }
+
+    /// Does the object move (more than one distinct position)?
+    pub fn moves(&self) -> bool {
+        let p0 = self.first_pos();
+        self.blocks.iter().any(|b| (b.pos.x - p0.x).abs() + (b.pos.y - p0.y).abs() + (b.pos.z - p0.z).abs() > 1e-4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_and_gain_follow_the_glides() {
+        let mut o = AudioObject::fixed("x", Role::Direct, "d0", 0, Vec3::new(-1.0, 1.0, 0.0), 0.0);
+        o.blocks[0].dur = 100;
+        o.blocks.push(ObjectBlock { start: 100, dur: u64::MAX, pos: Vec3::new(1.0, 1.0, 0.0), size: 0.0, gain_db: -240.0, interp: 100 });
+        assert_eq!(o.pos_at(50), Vec3::new(-1.0, 1.0, 0.0));
+        assert!((o.pos_at(150).x - 0.0).abs() < 1e-6);
+        assert_eq!(o.pos_at(500).x, 1.0);
+        assert!((o.gain_db_at(150) - crate::geom::lin_to_db(0.5)).abs() < 1e-4);
+        assert!(o.gain_db_at(300) < -200.0);
+        assert!(o.moves());
+    }
+}
