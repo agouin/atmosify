@@ -1,11 +1,12 @@
 # Atmosify Shop: search → buy → atmosify
 
-> **Status:** Proposal v0.2, for iteration · **Date:** 2026-12-17
+> **Status:** v0.3: S-A (the inbox) built; S-B onward proposed · **Date:** 2026-12-17
 > **One-liner:** Search for a song in Atmosify and click **Buy ↗** to buy it in the browser. When the lossless file lands in Downloads, Atmosify files it in your music folder and renders it as real Atmos. It then shows up in the Player.
 > Kept out of `DESIGN.md` until accepted, because another session has uncommitted v0.13 edits there. When folded in, it becomes §21, and decisions DS1–DS5 take the next free D-numbers.
 
 | Version | Changes |
 |---|---|
+| v0.3 | **S-A built** (§4.12): crate `atmosify-shop`, `atmosify inbox watch/scan/status/retry/render/service`, `atmosify import`. Verified end to end in a scratch home: an untagged DJ-store WAV, an album ZIP with cover, a Firefox `.part` download, a rejected MP3 and a skipped clip; four 5.1.2-RH renders, then one real-Atmos clip through AWS (`Dolby Digital Plus + Dolby Atmos`, 5.1.2-FH feed, ≈ $0.005) and a cap hold.<br>**Changes from v0.2:** v0.13's GUI folder became the *Atmosify* folder (renders only), so `shop.toml` has `library_dir` (default the XDG music folder, `~/Music`) and `renders_dir` (default `~/Music/atmosify`, the GUI and Player default). The shared `atmosify.toml` is deferred to S-B. The watcher runs headless (a systemd user unit) instead of inside the GUI; the GUI tab comes with search in S-B. **SoundScout is the first store to try** (open question 8). |
 | v0.2 | **Your answers folded in.**<br>• Genre order (EDM first, then rock, alternative, emo and punk) → per-label store routes.<br>• No Qobuz Sublime.<br>• CD ripping later (S-E).<br>• Sources are filed into the **configured music folder**.<br>• Default render is **Atmos 5.1.2-FH with real Atmos (AWS) on**.<br>• Per-track FLAC/WAV buying for now; Bandcamp sync undecided.<br>**Fits v0.13:** the music folder and Player (§14.2, §14.4) are reused, and the watcher **polls** like the Player (D21) rather than using inotify. The SQLite library is replaced by JSON files plus the Player's sidecar scan, so no new dependency.<br>**New:**<br>• Monstercat Gold → **SoundScout** (§1.2).<br>• Your first batch, Bad Computer, resolved on MusicBrainz (§1.6). It is the S-B acceptance test.<br>• Artist view with multi-select Wants.<br>• WAV is packed to FLAC bit-exactly on import.<br>• A monthly AWS spending cap. |
 | v0.1 | Research and first design. |
 
@@ -258,6 +259,21 @@ album  = false
 
 `ureq` (blocking, rustls; same reasoning as D17), `zip`, `unicode-normalization`, `strsim`, and later `keyring` (S-D). No SQLite and no inotify crate. FLAC packing and tagging use the ffmpeg already required (`-c:a flac`, metadata and cover mapping), with a PCM hash compare for the bit-exact check.
 
+### 4.12 As built (S-A, v0.3)
+
+```
+atmosify inbox watch            # run in a terminal (Ctrl-C stops; a render in flight is cancelled + requeued)
+atmosify inbox service --install   # or: a systemd user unit, then systemctl --user enable --now atmosify-inbox.service
+atmosify inbox status           # config, queue, AWS estimate this month, recent downloads
+atmosify inbox retry [ID…] [--over-cap]   # failed or held renders back in the queue
+atmosify import FILE|ZIP… [--copy] [--no-render]
+```
+
+- **Config:** `~/.config/atmosify/shop.toml`, written with comments on first use. **State:** `~/.local/share/atmosify/shop/`: `inbox.json` (the watermark, handled files), `library.json`, `queue.json`, `aws-spend.json`, under one file lock. `ATMOSIFY_SHOP_HOME=DIR` moves both, for trial runs.
+- **Watermark:** the first run records the time. Older files in the inbox are never touched, by mtime *or* ctime, because a browser may stamp the server's Last-Modified but its final rename sets ctime.
+- **Render:** `anchors.at(slider)` → stems (`render.device`, default auto) → `export::export` with Simple mode's targets and 24-bit FLAC, `SceneEdits::default()`, preset name = the anchor's name. It is skipped when a sidecar with the same `input_hash` + preset + layout already exists. Atmos estimates come from `AtmosConfig::estimate_usd` and are summed per UTC month.
+- **Not yet:** Wants, search, store links and the GUI tab (S-B). Every lossless arrival is rendered with the config's recipe.
+
 ---
 
 ## 5. GUI: *Get music* tab (Simple mode)
@@ -297,7 +313,7 @@ atmosify shop status
 
 | Phase | Scope | Network | Exit test |
 |---|---|---|---|
-| **S-A: inbox loop** | Shared `music_dir`, `shop` crate, polling watcher, safe unzip, gate, WAV→FLAC, filing, render queue on the Simple-mode recipe, AWS cap, `import`, `inbox` | none (AWS as today) | A Beatport-style WAV dropped into `~/Downloads` becomes `Music/…/…flac`, and an Atmos `.mp4` appears in the Player |
+| **S-A: inbox loop** ✅ v0.3 | Shared `music_dir`, `shop` crate, polling watcher, safe unzip, gate, WAV→FLAC, filing, render queue on the Simple-mode recipe, AWS cap, `import`, `inbox` | none (AWS as today) | A Beatport-style WAV dropped into `~/Downloads` becomes `Music/…/…flac`, and an Atmos `.mp4` appears in the Player |
 | **S-B: search and buy** | MusicBrainz songs and artist search, `stores.toml` with routes, Wants (single and batch), matcher, "owned", *Get music* tab, `find` / `want` | MusicBrainz | **Bad Computer batch:** artist search → tick ten → Buy → buy on Beatport (or SoundScout) → ten Atmos files in the Player, Wants *done*. *Walking on the Moon* goes through the loose-Want path |
 | **S-C: free and polish** | Internet Archive inline download, whole-album Wants, notifications | + archive.org | One-click live recording → Atmos |
 | **S-D: accelerators** (optional) | Bandcamp inline search and collection sync (if you decide yes), Qobuz with a partner key, pasted streaming links via Odesli | + stores | Bandcamp purchase lands with no browser download |
@@ -339,9 +355,9 @@ atmosify shop status
 5. ✅ Default render: Atmos 5.1.2-FH with real Atmos on.
 6. **Still open:** the Bandcamp sync. Per-track buying is fine for now, so S-D can wait.
 7. **New:** which *Walking on the Moon* do you mean (another artist, a remix, a link)?
-8. **New:** try SoundScout's free trial for the Monstercat songs (and report formats, cap, keep-after-cancel), or go straight to Beatport?
-9. **New:** OK to move `music_dir` into a shared `~/.config/atmosify/atmosify.toml` (touches v0.13 code)?
-10. **New:** is the AWS cap of $5/month right?
+8. ✅ SoundScout's free trial first, for the Monstercat songs. Still to learn from it: the formats, the download cap, and whether you keep the files after cancelling. Beatport is the fallback.
+9. Deferred to S-B: a shared `atmosify.toml` for the folders (S-A uses `shop.toml`'s `library_dir` and `renders_dir`, defaults matching the GUI's).
+10. ✅ AWS cap $5/month (`aws_monthly_cap_usd`).
 11. MusicBrainz contact for the User-Agent: a URL or address you're happy to send, or leave it generic.
 
 ---
