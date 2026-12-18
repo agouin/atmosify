@@ -1,0 +1,357 @@
+# Atmosify Shop: search → buy → atmosify
+
+> **Status:** Proposal v0.2, for iteration · **Date:** 2026-12-17
+> **One-liner:** Search for a song in Atmosify and click **Buy ↗** to buy it in the browser. When the lossless file lands in Downloads, Atmosify files it in your music folder and renders it as real Atmos. It then shows up in the Player.
+> Kept out of `DESIGN.md` until accepted, because another session has uncommitted v0.13 edits there. When folded in, it becomes §21, and decisions DS1–DS5 take the next free D-numbers.
+
+| Version | Changes |
+|---|---|
+| v0.2 | **Your answers folded in.**<br>• Genre order (EDM first, then rock, alternative, emo and punk) → per-label store routes.<br>• No Qobuz Sublime.<br>• CD ripping later (S-E).<br>• Sources are filed into the **configured music folder**.<br>• Default render is **Atmos 5.1.2-FH with real Atmos (AWS) on**.<br>• Per-track FLAC/WAV buying for now; Bandcamp sync undecided.<br>**Fits v0.13:** the music folder and Player (§14.2, §14.4) are reused, and the watcher **polls** like the Player (D21) rather than using inotify. The SQLite library is replaced by JSON files plus the Player's sidecar scan, so no new dependency.<br>**New:**<br>• Monstercat Gold → **SoundScout** (§1.2).<br>• Your first batch, Bad Computer, resolved on MusicBrainz (§1.6). It is the S-B acceptance test.<br>• Artist view with multi-select Wants.<br>• WAV is packed to FLAC bit-exactly on import.<br>• A monthly AWS spending cap. |
+| v0.1 | Research and first design. |
+
+---
+
+## 0. TL;DR
+
+- **There is still no legal "unlimited lossless downloads" subscription for all music.** Streaming subscriptions use DRM, and files you keep are sold per track or album. For **EDM** there is one exception worth testing: **SoundScout** (Monstercat Gold's successor since August 2026). It costs $8.99/mo billed annually ($107.88/yr), with a 14-day free trial. Gold offered MP3/FLAC/WAV downloads of the catalogue, but **SoundScout's pages don't confirm the formats, caps or keep-after-cancel rules**. The trial answers that.
+- **Your first ten songs are all Monstercat singles** (2018–2024; §1.6). Two ways to get them:
+  - **The SoundScout trial**, if it gives WAV/FLAC you can keep. Probably $0 now, but it bills $107.88 unless cancelled within 14 days. It pays off over Beatport at about 4 tracks a month.
+  - **Beatport WAV**, about $1.49 plus a lossless upgrade per track: **≈ $22 for all ten**. Real Atmos adds ≈ $0.30.
+- **Store routes by genre:**
+  - EDM: Beatport, then SoundScout (Monstercat and partner labels), Bandcamp and Traxsource.
+  - Classic, 90s and 2000s rock and alternative: Qobuz à la carte at CD quality, and used CDs later (S-E).
+  - Emo and punk: Bandcamp (most indie labels sell there), then Qobuz.
+- **Buy CD quality.** HTDemucs separates at 44.1 kHz, so hi-res buys nothing, but lossless matters (separation exposes codec artifacts).
+- **The flow:**
+  1. **Search** finds the song on MusicBrainz, or lists all of an artist's recordings to tick several.
+  2. **Buy ↗** records a Want and opens the store in your browser. Atmosify never handles payment.
+  3. **The Downloads watcher** (polling) unzips the download, gates out lossy files and packs WAV to FLAC. It files the song under the music folder and matches it to the Want.
+  4. **The render** runs with Simple mode's slider and *Make: Dolby Atmos (AWS)*.
+  5. The `.mp4` lands in `<music folder>/atmosify/`, and **the Player picks it up**.
+- **Build order:** S-A (the inbox loop, no network) → S-B (search and buy). S-B is done when the Bad Computer batch arrives as ten Atmos files in the Player.
+
+---
+
+## 1. Research: where lossless files come from (December 2026)
+
+### 1.1 Stores that sell DRM-free lossless files
+
+| Store | Best for (your genres) | Formats | Price model | Linux download | API for us |
+|---|---|---|---|---|---|
+| **Beatport** | **EDM** (Monstercat, most club labels) | WAV, AIFF (lossless is a per-track upgrade) | e.g. *Riddle* $1.49 + upgrade (~$0.75 per one guide; verify) | Browser | Partner only. Deep links |
+| **Traxsource** | House | WAV, AIFF | Per track | Browser | Deep links |
+| **Bandcamp** | **Emo, punk**, indie, some EDM labels | FLAC, ALAC, WAV, AIFF | Artist sets price. Re-downloadable forever | Browser, albums as ZIP | Public API gone. Undocumented web API (bandsnatch, bandcampsync) with your cookie |
+| **Qobuz** | **Classic, 90s and 2000s rock, alternative** (major-label catalogue) | FLAC 16/44.1 up to 24/192 | Per track or album, roughly $10–15 per album (verify) | Official browser route: *My Purchases*, per-track FLAC or album ZIP (≤100 tracks) | Partner keys by request (`api@qobuz.com`, per third parties). No scraped keys |
+| **Presto, eClassical, HDtracks, ProStudioMasters** | Classical, jazz, hi-res | FLAC | Per album | Browser | Links only, low priority |
+| **nugs.net** | Live concerts | FLAC purchases (15–20% subscriber discount) | Subscription is streaming | Browser | Links |
+
+### 1.2 Subscription-shaped options
+
+| Option | What you get | Fit |
+|---|---|---|
+| **SoundScout** (formerly Monstercat Gold, rebranded around 4 August 2026) | Personal **$8.99/mo billed annually ($107.88/yr)**. Creator $14.99/mo. **14-day free trial.** "High-quality streams & downloads". "10,000+" tracks licensed by labels, Monstercat included | **Best candidate for your EDM**, *if* the trial shows FLAC/WAV, no tight cap, and files you keep after cancelling. Gold offered MP3/FLAC/WAV; SoundScout's official pages don't say. One third party reports a 25-download trial cap. Personal plan = "personal projects", and listening at home fits |
+| **DJ pools** (zipDJ WAV tier ~$25–50/mo, others MP3) | Unlimited club downloads | ToS: *"strictly for promotional use as a professional DJ"*. No |
+| **Bandcamp Clubs** ($13/mo) | One curated album a month, yours to keep | Discovery, not on demand |
+| **Qobuz Sublime** (~$180/yr) | Discounted (mostly hi-res) purchases plus streaming | Skipped (your call, v0.2) |
+| **Streaming apps** | Lossless, often official Atmos mixes | DRM. Not building stream capture (DS4) |
+
+### 1.3 Gone (no adapters)
+
+- **Juno Download** closed 31 May / 1 June 2026.
+- **7digital** consumer store is now B2B under MassiveMusic.
+- **TIDAL's download store** closed October 2022.
+- **eMusic** status is unclear, and it was MP3 anyway.
+
+### 1.4 Free and legal
+
+- **Live Music Archive** (archive.org `etree`): 250,000+ concerts, lossless-only uploads, keyless `advancedsearch` API. Good for classic rock tapers' favourites.
+- Bandcamp name-your-price releases, and Creative Commons catalogues.
+
+### 1.5 Used CDs (S-E, "at some point")
+
+For classic, 90s and 2000s rock back catalogue, used CDs (~$1–5 each) plus a USB drive (~$30; the PC has only a virtual CD-ROM) plus `cyanrip` (AccurateRip-verified FLAC, MusicBrainz tags) are the cheapest lossless by far.
+
+### 1.6 Your first batch: Bad Computer (MusicBrainz, 2026-12-17)
+
+All ten found are **Monstercat** singles (ISRC registrant `CA6D2`). Beatport carries at least *Riddle* (MCS982) and *4D*.
+
+| Song | Credit | Released | Length | ISRC |
+|---|---|---|---|---|
+| Disarray | Bad Computer | 2018-01-22 | 4:07 | CA6D21700332 |
+| Paradigm | feat. Karra | 2018-07-02 | 3:11 | CA6D21800119 |
+| Sanctuary | Bad Computer | 2019-07-09 | 4:13 | CA6D21900219 |
+| Clarity | Bad Computer | 2020-03-03 | 3:20 | CA6D22000023 |
+| Riddle | Bad Computer | 2020-04-13 | 3:48 | CA6D22000057 |
+| Chasing Clouds | & Danyka Nadeau | 2020-06-17 | 3:37 | CA6D22000099 |
+| Somewhere New | Bad Computer | 2021-01-25 | 2:48 | CA6D22000558 |
+| Destroy Me | Bad Computer | 2021-03-01 | 4:00 | CA6D22000593 |
+| Your Spell | Bad Computer (*Somewhere New* EP) | 2021-04-15 | 3:04 | CA6D22100009 |
+| 4D | & Ryan Coss | 2024-01-08 | 2:56 | CA6D22300484 |
+| *Walking on the Moon* | **not under Bad Computer on MusicBrainz** | | | |
+
+*Walking on the Moon* may be by another artist, a remix, or simply missing from MusicBrainz. In the app it becomes a *loose* Want: artist and title only, with free-text store links. It matches on normalized artist, title and length.
+
+**Options for this batch**
+
+| Route | Cost now | Notes |
+|---|---|---|
+| SoundScout trial | probably $0 (cancel within 14 days), else $107.88/yr | Check first: FLAC/WAV offered for these tracks? Files kept after cancelling? Download cap? |
+| Beatport WAV | ≈ $15 + upgrades ≈ **$22** | Certain. Files are yours forever |
+| Real Atmos for all ten | ≈ $0.30 | AWS, ~$0.03 per song |
+
+---
+
+## 2. Goals and non-goals
+
+**Goals**
+- Search → **Buy ↗** → (buy in the browser) → song arrives as real Atmos in the Player, with no file dialogs.
+- **Batch:** list an artist's recordings, tick several, one Buy per store.
+- Already-owned songs show first, so nothing is bought twice. Lossless only, verified on arrival.
+- Works with any store, including ones without an adapter (the inbox).
+
+**Non-goals**
+- Payment, card details or store passwords, or automated checkout.
+- Stream capture or DRM circumvention (DS4).
+- Hi-res-first buying, or a full library manager.
+
+---
+
+## 3. The flow
+
+```
+ Search ──▶ MusicBrainz (1 req/s, cached) ──▶ recordings (ISRC, length, label)
+   │                                            │ + "you own this" (music folder index)
+   │                                            ▼
+   │                         label route (stores.toml) ──▶ offers: Beatport ↗ SoundScout ↗ …
+   ▼ Buy ↗ (one or many)
+ Want(s): song ids, slider t, Make, AWS ok ──▶ xdg-open store page ──▶ you pay in the browser
+                                                                          │ WAV / FLAC / ZIP
+   ┌──────────────────────────────────────────────────────────────────────┘
+   ▼ poll ~/Downloads every 2 s (D21 style)
+ settle → safe unzip → probe → lossless gate → WAV/AIFF → FLAC (bit-exact) → tag
+   → <music folder>/<Album Artist>/<Album>/<NN> <Title>.flac → match Want
+   → render queue (Simple mode's slider + Make: Dolby Atmos (AWS), monthly AWS cap)
+   → <music folder>/atmosify/<Artist> - <Title> [Atmos 5.1.2-FH].mp4 + sidecar
+   → Player (polls the music folder) shows it NEW
+```
+
+---
+
+## 4. Design
+
+### 4.1 Where it lives
+
+New crate **`crates/shop`** (HTTP, MusicBrainz, stores, Wants, inbox, matcher, queue). `engine` stays offline. `gui` (Simple mode gains a *Get music* tab) and `cli` depend on it. The Player is unchanged: it already finds finished renders by their sidecars.
+
+### 4.2 The music folder is shared
+
+- The folder is v0.13's `music_dir` (default `~/Music`), but today it lives in the GUI's eframe persistence. The watcher and CLI need it without the GUI. **Proposal:** a shared `~/.config/atmosify/atmosify.toml` with `music_dir` that the GUI, Player, CLI and shop all read. The GUI's folder picker writes it, and the GUI imports the eframe value once. *This touches v0.13 code (`app.rs`, the Player's `folder`); coordinate with that session.*
+- Sources go to `<music_dir>/<Album Artist>/<Album>/<NN> <Title>.flac`. A single's album is its release title, such as `Bad Computer/Riddle/01 Riddle.flac`. If tags and MusicBrainz give no release, it goes to `<Artist>/Singles/`.
+- Renders keep v0.13's `<music_dir>/atmosify/`.
+
+### 4.3 Search (MusicBrainz) and the artist view
+
+- `/ws/2/recording?query=recording:"…" AND artist:"…"` gives one row per recording, with releases folded underneath. `/ws/2/isrc/{isrc}` handles ISRC lookups.
+- **Artist view:** an artist search lists their recordings, singles first and newest first, with compilations (*Uncaged*, *Best of*) collapsed into the original. Each row has a checkbox, and you can **Want all ticked**.
+- MusicBrainz rules: about 1 req/s, back off on 503 (it was busy during this research), and send a User-Agent with your chosen contact (`mb_contact`, blank by default). Responses are cached for 7 days, and search runs on Enter.
+- When MusicBrainz has nothing (*Walking on the Moon*), the free-text query still produces store links and a **loose** Want.
+
+### 4.4 Stores and label routes (data, `presets/stores.toml`)
+
+```toml
+order = ["beatport", "bandcamp", "qobuz", "soundscout", "traxsource"]
+
+[store.beatport]
+search = "https://www.beatport.com/search?q={q}"
+[store.soundscout]
+search = "https://soundscout.com/search?q={q}"            # verify URL form
+[store.bandcamp]
+search = "https://bandcamp.com/search?q={q}&item_type=t"
+[store.qobuz]
+search = "https://www.qobuz.com/{region}/search?q={q}"   # verify URL form
+[store.traxsource]
+search = "https://www.traxsource.com/search?term={q}"
+
+# A route reorders offers by label (MusicBrainz) or ISRC registrant prefix.
+[[route]]
+match = { isrc_prefix = ["CA6D2"], label = ["Monstercat"] }
+order = ["soundscout", "beatport", "bandcamp"]
+```
+
+Tiers are as in v0.1:
+- **Link** (default) is a URL template.
+- **Search** gives inline results: Internet Archive, Qobuz only with a partner key, and Bandcamp opt-in.
+- **Sync** pulls your own purchases: Bandcamp (undecided), Qobuz with a key, and Internet Archive.
+
+For batch Wants, the Buy button opens **one** page per store (the artist or release page, or a search for the artist), not ten tabs.
+
+### 4.5 Wants
+
+- **Stored** in `data_dir/shop/wants.json`, written atomically (write a temp file, then rename) under a lock file. This avoids SQLite, since there are few writers and few rows.
+- **States:** `waiting → matched → rendering → done`, plus `failed` and `cancelled`. Stale after 14 days, but they never silently expire.
+- **Each Want snapshots, at Buy time:** the recording ids, the ISRCs, normalized artist and title, the length, the store, and **the render recipe**. The recipe is Simple mode's slider position (`CharacterAnchors::at(t)`) and *Make* (default **Dolby Atmos (AWS)**, i.e. the room's `atmos_layout` = 5.1.2-FH). A song bought on Max Wow is therefore rendered on Max Wow, even if you move the slider before it arrives.
+- **Album arrivals:** the matched track renders. The rest of the album is filed but not rendered, unless *whole album* is ticked.
+
+### 4.6 Inbox watcher and import
+
+- **Poll, not inotify** (as D21). Inbox folders default to `~/Downloads`. Each poll `stat`s the folder (its mtime) every 2 s and lists it only when the mtime changed. The watcher runs in the GUI while it's open. `atmosify inbox watch` covers headless use, and a systemd user unit can come later. On start it re-scans files newer than the last scan.
+- **Settle:** skip `*.part`, `*.crdownload` and `*.tmp`, and wait until the size is stable for 2 s.
+- **Accept:** `.flac .wav .aif .aiff .m4a(ALAC) .wv .zip`.
+- **Safe unzip** into `cache_dir/shop/staging/<hash>/`:
+  - Reject absolute paths and `..` components.
+  - Cap at 4 GB and 500 entries.
+  - Extract only audio and cover images.
+  - Downloads are untrusted, so nothing in them is ever executed.
+- **Gate** (via `ingest::probe`):
+  - Reject lossy files with a notice.
+  - Flag fake lossless (DESIGN §6).
+  - Read the tags and the ISRC. Beatport WAVs often carry little tagging, so the filename (`Artist - Title (Original Mix).wav`) is parsed as a fallback.
+- **WAV/AIFF → FLAC, bit-exact:** encode, decode both, compare the PCM hashes, then delete the WAV (`pack_wav = true`, the default). This adds proper tags (from the Want and MusicBrainz) and cover art, and saves ~40% space. FLAC and ALAC files are never touched.
+- **File** into the music folder (§4.2), `move` by default (`copy` and `leave` available), and de-duplicate by blake3.
+- **Manual import** uses the same path: `atmosify import PATH…`, or drag and drop.
+
+### 4.7 Matching
+
+| Signal | Score |
+|---|---|
+| ISRC equal, or MusicBrainz recording ID equal | 1.0 |
+| Normalized artist and title equal, length within ±2 s | 0.9 |
+| Same, length within ±8 s (edit or remaster) | 0.6, needs a click to confirm |
+| Fuzzy title (token-set ≥ 0.85) and artist, within ±2 s | 0.7, needs a click to confirm |
+
+- Normalization strips `feat./ft./with …`, `(Original Mix)`, `(Remastered …)` and `[Explicit]`, and folds case and accents.
+- **`(Extended Mix)` is not stripped.** Its different length makes it a confirm-click, because it's a different recording.
+- A score of 0.9 or more auto-matches. The newest Want wins a tie.
+
+### 4.8 Render queue
+
+- **One job at a time**, using the same path as Simple mode's **Atmosify** button: it waits for stems, then renders into `<music_dir>/atmosify/`.
+- **Real Atmos is on by default.** The Buy button shows the estimate (≈ $0.03 per song; ≈ $0.30 for the Bad Computer batch). The unattended encode doesn't ask again, but stops at a **monthly cap** (`aws_monthly_cap_usd = 5.00`, about 160 songs). Past the cap, a Want waits as *needs OK*.
+- **Sidecar:** gains a `source` block in `Provenance` (store, ISRC, MusicBrainz recording, library path). It is additive and optional, so the Player ignores it.
+- **When done:** a toast, plus `notify-send` if the window is hidden. The Player shows the song as NEW, as it already does.
+
+### 4.9 Config: `~/.config/atmosify/shop.toml`
+
+```toml
+inbox         = ["~/Downloads"]
+inbox_action  = "move"            # move | copy | leave
+pack_wav      = true              # WAV/AIFF → FLAC, bit-exact, then tag
+prefer        = "cd"              # cd | best
+mb_contact    = ""                # MusicBrainz User-Agent contact, your choice
+aws_monthly_cap_usd = 5.00
+
+[defaults]                        # used when a Want is made from the CLI
+make   = "atmos"                  # atmos | rh | both   (GUI uses Simple mode's current choice)
+slider = 1.0                      # 0 Max Faithful · 0.5 Balanced · 1 Max Wow
+album  = false
+```
+
+`music_dir` comes from the shared `atmosify.toml` (§4.2).
+
+### 4.10 Privacy and secrets
+
+- No store passwords. A Bandcamp cookie, if sync is ever enabled, lives in the keyring.
+- Requests carry only the search text and a User-Agent.
+- AWS stays as in §13.3 (content-hash keys).
+
+### 4.11 Dependencies (check versions at build time)
+
+`ureq` (blocking, rustls; same reasoning as D17), `zip`, `unicode-normalization`, `strsim`, and later `keyring` (S-D). No SQLite and no inotify crate. FLAC packing and tagging use the ffmpeg already required (`-c:a flac`, metadata and cover mapping), with a PCM hash compare for the bit-exact check.
+
+---
+
+## 5. GUI: *Get music* tab (Simple mode)
+
+```
+┌ Atmosify │ [Atmosify] [● Get music] │ Music folder [📁 ~/Music] ─────── Inbox ● 0  Queue 3/10 ─ [▶ Player] ┐
+│ 🔎 [ Bad Computer                                         ] [Search]  ( ) songs  (●) artist            │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Bad Computer · 10 recordings · label: Monstercat → SoundScout, Beatport              [☑ all] [☐ none] │
+│ ☑ 4D (& Ryan Coss) · 2024 · 2:56                                                                      │
+│ ☑ Your Spell · 2021 · 3:04                                                                            │
+│ ☑ Destroy Me · 2021 · 4:00             ✓ owned · Bad Computer/Destroy Me/01 Destroy Me.flac        │
+│ …                                                                                                      │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ 9 to buy · Make: Dolby Atmos (AWS) ≈ $0.27 · Max Wow        [Buy on Beatport ↗] [Try SoundScout ↗]   │
+├────────────────────────────────────────────────────────────────────────────────────────────────────────┤
+│ Wants  9 waiting (Beatport, 2 min)        Inbox  —        Queue  Riddle: stems 42% ▓▓▓▓░░░░ → AWS      │
+└────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 6. CLI
+
+```
+atmosify find "artist - title" | --artist "Bad Computer" [--json]   # numbered rows
+atmosify want <n…|all> [--store beatport] [--make atmos|rh|both] [--slider 1.0] [--album]
+atmosify inbox scan | watch
+atmosify import PATH…
+atmosify wants [--cancel <id>]
+atmosify shop status
+```
+
+---
+
+## 7. Phases
+
+| Phase | Scope | Network | Exit test |
+|---|---|---|---|
+| **S-A: inbox loop** | Shared `music_dir`, `shop` crate, polling watcher, safe unzip, gate, WAV→FLAC, filing, render queue on the Simple-mode recipe, AWS cap, `import`, `inbox` | none (AWS as today) | A Beatport-style WAV dropped into `~/Downloads` becomes `Music/…/…flac`, and an Atmos `.mp4` appears in the Player |
+| **S-B: search and buy** | MusicBrainz songs and artist search, `stores.toml` with routes, Wants (single and batch), matcher, "owned", *Get music* tab, `find` / `want` | MusicBrainz | **Bad Computer batch:** artist search → tick ten → Buy → buy on Beatport (or SoundScout) → ten Atmos files in the Player, Wants *done*. *Walking on the Moon* goes through the loose-Want path |
+| **S-C: free and polish** | Internet Archive inline download, whole-album Wants, notifications | + archive.org | One-click live recording → Atmos |
+| **S-D: accelerators** (optional) | Bandcamp inline search and collection sync (if you decide yes), Qobuz with a partner key, pasted streaming links via Odesli | + stores | Bandcamp purchase lands with no browser download |
+| **S-E: later** | CD ripping (`cyanrip`, USB drive), *official Atmos mix exists* badge (TIDAL `mediaTags`) | + tidal | Used CD → Atmos with AccurateRip in the provenance |
+
+---
+
+## 8. Risks
+
+| Risk | Mitigation |
+|---|---|
+| A store changes its URLs or endpoints | Stores and routes are data, Link tier is the default, and the inbox always works |
+| Wrong match renders the wrong song | Auto-match only at ≥ 0.9; Extended or edited mixes need a click |
+| A malicious download | Zip guards, an extension allowlist, staging, and ffprobe or ffmpeg in subprocesses only |
+| Silent AWS spend (Atmos on by default) | Estimate on Buy, plus a $5/month cap with *needs OK* beyond it |
+| SoundScout terms (formats, caps, keep after cancel) | Verify in the trial before relying on it. Beatport is the fallback |
+| Clash with v0.13 work | Shared-config change coordinated, Player untouched, sidecar change additive |
+
+---
+
+## 9. Decisions (proposed; renumber when folded in)
+
+| ID | Decision |
+|---|---|
+| DS1 | Atmosify never takes payment or stores store passwords. Purchases happen in your browser |
+| DS2 | The polling inbox watcher is the universal acquisition path. Store adapters are optional, data-driven (`stores.toml`, label routes), and Link tier by default |
+| DS3 | Music network I/O lives in a new `shop` crate with blocking `ureq`. `engine` stays offline |
+| DS4 | DRM-free files only (bought, owned or free). No stream capture, DRM circumvention or scraped keys |
+| DS5 | Sources are filed under the shared music folder. Lossy is rejected. FLAC and ALAC are never touched. WAV/AIFF is packed to FLAC bit-exactly. Wants are JSON. Renders default to the Want's snapshot of Simple mode (Atmos AWS, 5.1.2-FH), with a monthly AWS cap |
+
+---
+
+## 10. Open questions
+
+1. ✅ Genres: EDM, then classic, 90s and 2000s rock, alternative, emo and punk → routes (§4.4).
+2. ✅ No Qobuz Sublime.
+3. ✅ CD ripping later (S-E).
+4. ✅ Sources go to the configured music folder (§4.2).
+5. ✅ Default render: Atmos 5.1.2-FH with real Atmos on.
+6. **Still open:** the Bandcamp sync. Per-track buying is fine for now, so S-D can wait.
+7. **New:** which *Walking on the Moon* do you mean (another artist, a remix, a link)?
+8. **New:** try SoundScout's free trial for the Monstercat songs (and report formats, cap, keep-after-cancel), or go straight to Beatport?
+9. **New:** OK to move `music_dir` into a shared `~/.config/atmosify/atmosify.toml` (touches v0.13 code)?
+10. **New:** is the AWS cap of $5/month right?
+11. MusicBrainz contact for the User-Agent: a URL or address you're happy to send, or leave it generic.
+
+---
+
+## Sources
+
+- SoundScout / Monstercat: [Gold is now SoundScout](https://www.monstercat.com/gold) · [SoundScout plans](https://soundscout.com/pricing/plans?term=Annual) · [SoundScout FAQ](https://soundscout.com/contact-us#faq) · [Monstercat Gold (fan wiki)](https://monstercat.fandom.com/wiki/Monstercat_Gold) · [SoundScout review](https://streamermusic.com/stream-safe-music/soundscout/) · [Gold downloads in MP3, FLAC & WAV (2019)](https://x.com/Monstercat/status/1177708243109498882)
+- Bad Computer: [Monstercat artist page](https://Monstercat.com/artist/badcomputer) · [Beatport: Riddle](https://www.beatport.com/ja/release/riddle/2925955) · [Beatport: 4D](https://www.beatport.com/track/4d/18372971) · MusicBrainz recording search (ISRCs above)
+- Qobuz: [Sublime](https://www.qobuz.com/us-en/music/streaming/offers/sublime/hifi-sublime-plus-yearly-streaming) · [Browser downloads (Linux)](https://help.qobuz.com/en/articles/369150-download-full-albums-without-qobuz-downloader) · [API listing](https://apis.io/providers/qobuz/)
+- Bandcamp: [Bandcamp Clubs](https://blog.bandcamp.com/2025/09/01/discover-bandcamp-clubs-curated-music-experiences/) · [Clubs at $13/mo](https://www.musicbusinessworldwide.com/bandcamp-launches-human-curated-bandcamp-clubs-at-13-a-month/) · [bandsnatch](https://lib.rs/crates/bandsnatch) · [bandcampsync](https://pypi.org/project/bandcampsync/)
+- Closures: [Juno Download shuts down](https://www.digitaldjtips.com/juno-download-shuts-down-after-20-years/) · [MassiveMusic notice](https://distribution-support.studio.massivemusic.com/news/18/juno-download-has-closed-as-of-31-may-2026.aspx) · [Comparison of digital music stores](https://en.wikipedia.org/wiki/Comparison_of_digital_music_stores) · [7digital](https://en.wikipedia.org/wiki/7digital)
+- DJ pools: [Digital DJ Pool pricing](https://digitaldjpool.com/pricing/) · [Record pools compared](https://www.thedjrevolution.com/best-record-pools-for-djs/) · [zipDJ terms](https://www.zipdj.com/?p=33443) · [Beatport store notes](https://dj.community/track-stores/beatport)
+- Other: [nugs.net plans](https://help.nugs.net/support/solutions/articles/6000081182-how-much-are-subscriptions-and-what-is-included-) · [Live Music Archive](https://help.archive.org/help/live-music-archive-etree-org/) · [MusicBrainz API](https://musicbrainz.org/doc/MusicBrainz_API) · [Rate limiting](https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting) · [eMusic](https://en.wikipedia.org/wiki/EMusic)
