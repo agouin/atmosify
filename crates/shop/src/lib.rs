@@ -1,0 +1,243 @@
+//! Atmosify shop, phase S-A (docs/shop-design.md): the Downloads inbox. A lossless download is
+//! filed under the music folder and rendered as Simple mode would (real Atmos by default) into
+//! the Atmosify folder, where the Player picks it up. No network code here: buying happens in
+//! your browser (DS1), and the inbox is the one path every store shares (DS2).
+
+pub mod config;
+pub mod import;
+pub mod inbox;
+pub mod library;
+pub mod pack;
+pub mod queue;
+pub mod spend;
+pub mod store;
+pub mod tags;
+pub mod unzip;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use atmosify_engine::Progress;
+
+pub use config::{Home, InboxAction, Make, ShopConfig};
+pub use import::Outcome;
+use queue::{JobState, Rendered};
+
+/// Something the inbox did, for the CLI log (and notifications).
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// A finished download was picked up.
+    Arrived(PathBuf),
+    Imported(Outcome),
+    Queued { id: u64, name: String },
+    /// A render moved to a new stage (`Separating stems`, `Encoding Atmos (AWS)` …).
+    Stage { id: u64, name: String, stage: String, fraction: f32 },
+    Rendered { id: u64, name: String, outputs: Vec<PathBuf>, note: String },
+    Held { id: u64, name: String, reason: String },
+    Failed { id: u64, name: String, error: String },
+    /// Couldn't import a download (I/O and the like); it will not be retried automatically.
+    Error { path: PathBuf, error: String },
+}
+
+pub type Log = Arc<dyn Fn(&Event) + Send + Sync>;
+
+pub struct Shop {
+    pub home: Home,
+    pub cfg: ShopConfig,
+}
+
+impl Shop {
+    /// The user's shop (`~/.config/atmosify/shop.toml`, written with defaults on first use).
+    pub fn open() -> Result<Shop> {
+        let home = Home::locate()?;
+        let cfg = ShopConfig::load_or_init(&home)?;
+        Ok(Shop { home, cfg })
+    }
+
+    /// Import files or ZIPs by hand (same gate, filing and queue as the inbox).
+    pub fn import(&self, paths: &[PathBuf], action: InboxAction, render: bool, log: &Log) -> Result<()> {
+        for p in paths {
+            self.import_one(p, action, render, log);
+        }
+        Ok(())
+    }
+
+    fn import_one(&self, p: &Path, action: InboxAction, render: bool, log: &Log) -> Vec<Outcome> {
+        match import::import_path(&self.home, &self.cfg, p, action) {
+            Ok(outs) => {
+                for o in &outs {
+                    log(&Event::Imported(o.clone()));
+                    self.notify_import(o);
+                    if let Outcome::Filed { entry, .. } = o
+                        && render
+                    {
+                        match queue::enqueue(&self.home, &self.cfg, entry) {
+                            Ok(id) => log(&Event::Queued { id, name: entry.tags.display().unwrap_or_else(|| entry.origin.clone()) }),
+                            Err(e) => log(&Event::Error { path: entry.path.clone(), error: format!("queueing: {e:#}") }),
+                        }
+                    }
+                }
+                outs
+            }
+            Err(e) => {
+                log(&Event::Error { path: p.to_path_buf(), error: format!("{e:#}") });
+                self.notify("Atmosify: couldn't import a download", &format!("{}: {e:#}", file_name(p)));
+                vec![]
+            }
+        }
+    }
+
+    /// Watch the inbox and render arrivals until `stop` (Ctrl-C) — or, with `once`, until the
+    /// downloads present now are handled and the queue is empty.
+    pub fn run(&self, once: bool, stop: Arc<AtomicBool>, log: Log) -> Result<()> {
+        let mut w = inbox::Watcher::new(&self.home, &self.cfg)?;
+        let n = queue::recover(&self.home)?;
+        if n > 0 {
+            tracing::info!("{n} interrupted render(s) back in the queue");
+        }
+        let idle = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (home, cfg, stop, idle, log) = (self.home.clone(), self.cfg.clone(), stop.clone(), idle.clone(), log.clone());
+            std::thread::Builder::new().name("shop-render".into()).spawn(move || render_loop(&home, &cfg, &stop, &idle, &log))?
+        };
+        let poll = Duration::from_millis(if once { 250 } else { self.cfg.poll_ms.max(250) });
+        let start = Instant::now();
+        let auto = self.cfg.render.auto;
+        while !stop.load(Ordering::Relaxed) {
+            for (path, stamp) in w.poll()? {
+                log(&Event::Arrived(path.clone()));
+                let outs = self.import_one(&path, self.cfg.inbox_action, auto, &log);
+                let word = outs.first().map(|o| o.word()).unwrap_or("error");
+                w.mark(&path, stamp, word)?;
+            }
+            // `once`: done when nothing is settling (after one settle period) and the queue is idle.
+            if once && w.settling() == 0 && start.elapsed() > Duration::from_millis(self.cfg.settle_ms + 500) && idle.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(poll);
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = worker.join();
+        Ok(())
+    }
+
+    /// Render queued jobs until the queue is empty, or until `stop` (no inbox).
+    pub fn drain(&self, stop: Arc<AtomicBool>, log: Log) -> Result<()> {
+        let idle = AtomicBool::new(false);
+        render_queue(&self.home, &self.cfg, &stop, &idle, &log, true);
+        Ok(())
+    }
+
+    fn notify_import(&self, o: &Outcome) {
+        match o {
+            Outcome::Rejected { name, reason } => self.notify("Atmosify: download not used", &format!("{name}: {reason}")),
+            Outcome::Filed { entry, .. } if !self.cfg.render.auto => {
+                self.notify("Atmosify: filed", &entry.tags.display().unwrap_or_else(|| entry.origin.clone()))
+            }
+            _ => {}
+        }
+    }
+
+    fn notify(&self, summary: &str, body: &str) {
+        notify(self.cfg.notify, summary, body);
+    }
+}
+
+/// A desktop notification, if `notify-send` is there.
+pub fn notify(enabled: bool, summary: &str, body: &str) {
+    if !enabled {
+        return;
+    }
+    let _ = std::process::Command::new("notify-send")
+        .args(["--app-name=Atmosify", "--icon=atmosify", summary, body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut c| c.wait());
+}
+
+fn render_loop(home: &Home, cfg: &ShopConfig, stop: &Arc<AtomicBool>, idle: &AtomicBool, log: &Log) {
+    render_queue(home, cfg, stop, idle, log, false);
+}
+
+/// Render jobs one at a time. `drain`: return when the queue is empty; else poll until `stop`.
+fn render_queue(home: &Home, cfg: &ShopConfig, stop: &Arc<AtomicBool>, idle: &AtomicBool, log: &Log, drain: bool) {
+    while !stop.load(Ordering::Relaxed) {
+        let job = match queue::claim(home) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::error!("render queue: {e:#}");
+                None
+            }
+        };
+        let Some(job) = job else {
+            idle.store(true, Ordering::Relaxed);
+            if drain {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1000));
+            continue;
+        };
+        idle.store(false, Ordering::Relaxed);
+        let progress = Progress::new();
+        // Report stage changes while the render runs; cancel it if we are told to stop.
+        let watch_done = Arc::new(AtomicBool::new(false));
+        let monitor = {
+            let (p, done, stop, log, id, name) = (progress.clone(), watch_done.clone(), stop.clone(), log.clone(), job.id, job.name.clone());
+            std::thread::spawn(move || {
+                let mut last = String::new();
+                while !done.load(Ordering::Relaxed) {
+                    let (stage, f) = p.get();
+                    if stage != last && !stage.is_empty() {
+                        log(&Event::Stage { id, name: name.clone(), stage: stage.clone(), fraction: f });
+                        last = stage;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        p.cancel();
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })
+        };
+        let res = queue::run(home, cfg, &job, &progress);
+        watch_done.store(true, Ordering::Relaxed);
+        let _ = monitor.join();
+        let (state, outputs, note) = match res {
+            Ok(Rendered::Done { outputs, note }) => {
+                log(&Event::Rendered { id: job.id, name: job.name.clone(), outputs: outputs.clone(), note: note.clone() });
+                if !outputs.is_empty() {
+                    notify(cfg.notify, &format!("Ready: {}", job.name), &format!("{note}\nIn the Player ({})", config::tilde(&cfg.renders_dir)));
+                }
+                (JobState::Done, outputs, note)
+            }
+            Ok(Rendered::Held(reason)) => {
+                log(&Event::Held { id: job.id, name: job.name.clone(), reason: reason.clone() });
+                notify(cfg.notify, &format!("Waiting: {}", job.name), &reason);
+                (JobState::Held, vec![], reason)
+            }
+            Err(e) if progress.cancelled() => {
+                // Stopped mid-render: back to the queue for the next run.
+                let _ = queue::finish(home, job.id, JobState::Queued, vec![], "interrupted".into());
+                log(&Event::Failed { id: job.id, name: job.name.clone(), error: format!("interrupted ({e:#}); it will run again next time") });
+                continue;
+            }
+            Err(e) => {
+                let error = format!("{e:#}");
+                log(&Event::Failed { id: job.id, name: job.name.clone(), error: error.clone() });
+                notify(cfg.notify, &format!("Render failed: {}", job.name), &error);
+                (JobState::Failed, vec![], error)
+            }
+        };
+        if let Err(e) = queue::finish(home, job.id, state, outputs, note) {
+            tracing::error!("render queue: {e:#}");
+        }
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
