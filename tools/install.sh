@@ -156,7 +156,7 @@ fi
 
 if [[ -n "$previous" && "$previous" != "$stamp" ]]; then say "Replaced: $previous"; fi
 say "Installed: $stamp"
-say "  $LIB  ·  launchers in $BIN  ·  menu: Atmosify, Atmosify Player"
+say "  $LIB  ·  launchers in $BIN  ·  menu: Atmosify"
 running="$(pgrep -x 'atmosify-gui|atmosify-player' -d ' ' 2>/dev/null || true)"
 [[ -n "$running" ]] && warn "Atmosify is running (pid $running): restart it to use the new version"
 exit 0
