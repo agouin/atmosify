@@ -1,20 +1,39 @@
-//! `atmosify-gui`: the desktop app (DESIGN §14): Simple mode (one slider, the default) and
-//! Advanced mode (every knob). egui/eframe on Wayland via wgpu. Its companion, `atmosify-player`,
-//! plays the renders.
+//! `atmosify-gui`: the desktop app (DESIGN §14), in three tabs:
+//! - **Atmosify**: Simple mode (one slider, the default) and Advanced mode (every knob);
+//! - **Store**: search the stores, buy, and get it atmosified (docs/shop-design.md);
+//! - **Library**: play what was made (DESIGN §14.4; also standalone as `atmosify-player`).
+//!
+//! egui/eframe on Wayland via wgpu. A store's own pages open in the checkout window,
+//! `atmosify-gui --checkout`, a second process of this program (WebKitGTK can't live in this window).
 //!
 //! Usage: `atmosify-gui [song.flac | Song.atmosify.toml]`
 
 mod app;
+mod checkout;
+#[allow(dead_code)]
+mod player;
 mod room;
 mod simple;
+mod store_tab;
 mod theme;
 mod timeline;
 mod views;
 mod worker;
 
+use app::Tab;
 use eframe::egui;
 
-struct Gui(app::App, Option<Shot>);
+struct Gui {
+    app: app::App,
+    shot: Option<Shot>,
+    library: player::PlayerApp,
+    store: store_tab::StoreTab,
+    /// The Atmosify folder the Library was last pointed at (either side may change it).
+    synced_folder: std::path::PathBuf,
+    /// Asking whether to quit while purchases are still being atmosified.
+    quit_dialog: bool,
+    quit_ok: bool,
+}
 
 /// Debug hook: `ATMOSIFY_SCREENSHOT=/tmp/x.ppm atmosify-gui song.flac` waits until loading and
 /// rendering settle, writes a screenshot of the window (binary PPM) and exits.
@@ -24,7 +43,8 @@ struct Gui(app::App, Option<Shot>);
 /// `ATMOSIFY_SHOT_SEEK=95.5` (playhead, seconds) and `ATMOSIFY_SHOT_MODE=simple|advanced` set up
 /// the state to capture. `ATMOSIFY_SHOT_FOLDER=/dir` (Atmosify folder), `ATMOSIFY_SHOT_OUTPUT=pcm|atmos|both`
 /// and `ATMOSIFY_SHOT_EXPORT=1` (press Atmosify / Render once settled, capture when it's done) test
-/// the Simple-mode flow end to end.
+/// the Simple-mode flow end to end. `ATMOSIFY_SHOT_TAB=store|library` captures that tab, and
+/// `ATMOSIFY_SHOT_SEARCH="…"` runs a Store search first.
 struct Shot {
     path: std::path::PathBuf,
     idle: u32,
@@ -78,41 +98,127 @@ impl Shot {
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let app = &mut self.0;
+        let app = &mut self.app;
         app.poll(&ctx);
-        app.keyboard(&ctx);
-        if let Some(s) = &mut self.1 {
+        self.library.poll();
+        self.store.poll();
+        // One Atmosify folder: renders go there and the Library plays from there.
+        let f = app.folder();
+        if f != self.synced_folder {
+            self.library.set_folder(f.clone());
+            self.synced_folder = f;
+        } else if self.library.folder() != f {
+            self.synced_folder = self.library.folder();
+            app.settings.folder = Some(self.synced_folder.clone());
+        }
+        if let Some(p) = self.store.play.take().or_else(|| app.play_in_library.take()) {
+            app.settings.tab = Tab::Library;
+            self.library.play_path(&p);
+        }
+        if let Some(s) = &mut self.shot {
+            if app.settings.tab == Tab::Store && (self.store.settling() || self.store.busy() > 0) {
+                s.idle = 0;
+            }
             s.tick(&ctx, app);
         }
 
-        match app.settings.mode {
-            app::Mode::Simple => {
-                egui::Panel::top("simple-top").show(ui, |ui| {
-                    ui.add_space(5.0);
-                    simple::top_bar(ui, app);
-                    ui.add_space(4.0);
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Atmosify").size(17.0).strong().color(theme::ACCENT));
+                ui.add_space(14.0);
+                for (t, name) in [(Tab::Atmosify, "✦ Atmosify"), (Tab::Store, "🛒 Store"), (Tab::Library, "▶ Library")] {
+                    if ui.selectable_label(app.settings.tab == t, egui::RichText::new(name).size(15.0)).clicked() {
+                        app.settings.tab = t;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let n = self.store.busy();
+                    if n > 0 {
+                        ui.label(egui::RichText::new(format!("✦ {n} purchase{} on the way", if n == 1 { "" } else { "s" })).color(theme::WARN));
+                    }
                 });
-                egui::Panel::bottom("simple-status").show(ui, |ui| {
-                    ui.add_space(3.0);
-                    simple::status_bar(ui, app);
-                    ui.add_space(3.0);
-                });
-                egui::CentralPanel::default().show(ui, |ui| simple::body(ui, app));
+            });
+            ui.add_space(3.0);
+        });
+        match app.settings.tab {
+            Tab::Atmosify => {
+                app.keyboard(&ctx);
+                match app.settings.mode {
+                    app::Mode::Simple => {
+                        egui::Panel::top("simple-top").show(ui, |ui| {
+                            ui.add_space(5.0);
+                            simple::top_bar(ui, app);
+                            ui.add_space(4.0);
+                        });
+                        egui::Panel::bottom("simple-status").show(ui, |ui| {
+                            ui.add_space(3.0);
+                            simple::status_bar(ui, app);
+                            ui.add_space(3.0);
+                        });
+                        egui::CentralPanel::default().show(ui, |ui| simple::body(ui, app));
+                    }
+                    app::Mode::Advanced => advanced(ui, app),
+                }
+                if app.settings.mode == app::Mode::Advanced {
+                    views::loading_overlay(&ctx, app);
+                }
             }
-            app::Mode::Advanced => advanced(ui, app),
+            Tab::Store => self.store.show(ui, app),
+            Tab::Library => {
+                self.library.keyboard(&ctx);
+                self.library.show(ui);
+            }
         }
         views::dialogs(&ctx, app);
-        if app.settings.mode == app::Mode::Advanced {
-            views::loading_overlay(&ctx, app);
-        }
         views::toasts(&ctx, app);
+        self.quit_guard(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         // A debug capture sets up its own state; it must not overwrite the user's settings.
-        if self.1.is_none() {
-            self.0.save_settings(storage);
+        if self.shot.is_none() {
+            self.app.save_settings(storage);
+            self.library.save(storage);
         }
+    }
+
+    fn on_exit(&mut self) {
+        self.library.on_exit();
+        self.store.on_exit();
+    }
+}
+
+impl Gui {
+    /// Closing while purchases are still downloading or rendering here: ask first (a render
+    /// would be cancelled and run again next time).
+    fn quit_guard(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_ok && self.store.busy() > 0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_dialog = true;
+        }
+        if !self.quit_dialog {
+            return;
+        }
+        let n = self.store.busy();
+        if n == 0 {
+            self.quit_dialog = false;
+            return;
+        }
+        egui::Window::new("Still atmosifying").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label(format!("{n} purchase{} still on the way here. Quit, and it finishes the next time Atmosify opens.", if n == 1 { " is" } else { "s are" }));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(egui::RichText::new("Keep Atmosify open").strong()).clicked() {
+                    self.quit_dialog = false;
+                }
+                if ui.button("Quit anyway").clicked() {
+                    self.quit_ok = true;
+                    self.quit_dialog = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
     }
 }
 
@@ -159,6 +265,14 @@ fn main() -> eframe::Result {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,atmosify=info".into()))
         .init();
+    // The checkout window: a store's pages, opened by the Store tab's Buy.
+    if std::env::args().nth(1).as_deref() == Some("--checkout") {
+        if let Err(e) = checkout::run(std::env::args().nth(2)) {
+            eprintln!("atmosify checkout: {e:#}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Atmosify")
@@ -213,7 +327,21 @@ fn main() -> eframe::Result {
                     _ => {}
                 }
             }
-            Ok(Box::new(Gui(app, shot)))
+            let mut library = player::PlayerApp::new(&cc.egui_ctx, cc.storage, Some(app.folder()));
+            library.embedded = true;
+            let mut store = store_tab::StoreTab::new(&cc.egui_ctx);
+            if shot.is_some() {
+                match std::env::var("ATMOSIFY_SHOT_TAB").as_deref() {
+                    Ok("store") => app.settings.tab = Tab::Store,
+                    Ok("library") => app.settings.tab = Tab::Library,
+                    _ => app.settings.tab = Tab::Atmosify,
+                }
+                if let Ok(q) = std::env::var("ATMOSIFY_SHOT_SEARCH") {
+                    store.start_search(q);
+                }
+            }
+            let synced_folder = app.folder();
+            Ok(Box::new(Gui { app, shot, library, store, synced_folder, quit_dialog: false, quit_ok: false }))
         }),
     )
 }

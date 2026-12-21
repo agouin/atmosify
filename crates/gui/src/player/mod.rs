@@ -1,16 +1,16 @@
-//! `atmosify-player`: plays the Atmosify renders in a folder (DESIGN §14.4). It watches the
+//! The Library (DESIGN §14.4): the Atmosify GUI's *Library* tab, and on its own the
+//! `atmosify-player` window. It plays the Atmosify renders in a folder: it watches the
 //! folder and lists each finished render as soon as its sidecar lands, grouped by song: real
 //! Atmos `.mp4`s are bitstreamed to the AVR, PCM renders go out as multichannel HDMI, the
 //! system default device gets a stereo downmix, and a Google Cast device gets the file as it is
-//! (an Atmos .mp4 stays Atmos for the TV or its AVR). Pair it with `atmosify-gui` pointed at the same
-//! folder: Atmosify a song there, and it appears here ready to play.
+//! (an Atmos .mp4 stays Atmos for the TV or its AVR). In the GUI it follows the Atmosify folder:
+//! atmosify (or buy) a song in another tab, and it appears here ready to play.
 //!
-//! Usage: `atmosify-player [folder]` (default: the last folder, else `~/Music/atmosify`)
+//! Standalone: `atmosify-player [folder]` (default: the last folder, else `~/Music/atmosify`)
 
-#[allow(dead_code)]
-#[path = "../theme.rs"]
-mod theme;
 mod output;
+
+use crate::theme;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -150,8 +150,12 @@ struct Toast {
     at: Instant,
 }
 
-struct PlayerApp {
+pub(crate) struct PlayerApp {
     settings: Settings,
+    /// A tab in the GUI (no window title of its own).
+    pub(crate) embedded: bool,
+    /// A render to play as soon as the scanner lists it (the Store's ▶ Play on a fresh render).
+    pending_play: Option<PathBuf>,
     room: RoomProfile,
     pcms: Vec<HdmiPcm>,
     receiver: Option<HdmiPcm>,
@@ -217,20 +221,22 @@ fn spawn_scanner(folder: PathBuf, tx: Sender<Msg>, ctx: egui::Context) -> Sender
 }
 
 impl PlayerApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> PlayerApp {
-        theme::apply(&cc.egui_ctx);
-        let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
-        if let Some(arg) = std::env::args_os().nth(1).map(PathBuf::from) {
-            settings.folder = Some(std::fs::canonicalize(&arg).unwrap_or(arg));
+    /// `folder`: play from here (the GUI's Atmosify folder; the command-line folder standalone).
+    pub(crate) fn new(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>, folder: Option<PathBuf>) -> PlayerApp {
+        let mut settings: Settings = storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
+        if let Some(f) = folder {
+            settings.folder = Some(std::fs::canonicalize(&f).unwrap_or(f));
         }
         let room = RoomProfile::living_room();
         let (tx, rx) = unbounded();
         let folder = settings.folder.clone().unwrap_or_else(default_folder);
-        let scan_tx = spawn_scanner(folder, tx.clone(), cc.egui_ctx.clone());
+        let scan_tx = spawn_scanner(folder, tx.clone(), ctx.clone());
         let receiver = hdmi::find_receiver(room.live.monitor_name.as_deref());
-        output::discover_casts(tx.clone(), cc.egui_ctx.clone());
+        output::discover_casts(tx.clone(), ctx.clone());
         PlayerApp {
             settings,
+            embedded: false,
+            pending_play: None,
             pcms: hdmi::list(),
             receiver,
             casts: vec![],
@@ -253,12 +259,74 @@ impl PlayerApp {
             last_heard: None,
             confirm_loud: None,
             drag_s: None,
-            ctx: cc.egui_ctx.clone(),
+            ctx: ctx.clone(),
         }
     }
 
-    fn folder(&self) -> PathBuf {
+    pub(crate) fn folder(&self) -> PathBuf {
         self.settings.folder.clone().unwrap_or_else(default_folder)
+    }
+
+    /// Play from another folder (the GUI's Atmosify folder changed).
+    pub(crate) fn set_folder(&mut self, d: PathBuf) {
+        if self.settings.folder.as_ref() == Some(&d) {
+            return;
+        }
+        self.settings.folder = Some(d.clone());
+        self.songs.clear();
+        self.known.clear();
+        self.new_keys.clear();
+        self.scanned = false;
+        let _ = self.scan_tx.send(d);
+    }
+
+    /// Select and play the song this render belongs to, now or as soon as it is listed.
+    pub(crate) fn play_path(&mut self, path: &Path) {
+        let hit = self.songs.iter().find_map(|s| s.renders.iter().position(|r| r.media == path).map(|i| (s.key.clone(), i)));
+        match hit {
+            Some((key, i)) => {
+                self.pending_play = None;
+                self.selected = Some(key.clone());
+                self.play(&key, i, 0.0, false);
+            }
+            None => self.pending_play = Some(path.to_path_buf()),
+        }
+    }
+
+    /// The Library's panels, list, dialogs and toasts, inside `ui` (a tab, or the whole window).
+    pub(crate) fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("player-top").show(ui, |ui| {
+            ui.add_space(5.0);
+            self.top_bar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("player-transport").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.transport(ui);
+            ui.add_space(6.0);
+        });
+        egui::CentralPanel::default().show(ui, |ui| self.list(ui));
+        self.dialogs(&ctx);
+        self.toasts(&ctx);
+    }
+
+    pub(crate) fn save(&self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+    }
+
+    /// Something is playing (the GUI asks before quitting).
+    pub(crate) fn playing(&self) -> bool {
+        self.now.as_ref().is_some_and(|n| n.playing())
+    }
+
+    /// Stop a cast before the media server goes away with the process.
+    pub(crate) fn on_exit(&mut self) {
+        if let Some(n) = self.now.take()
+            && let State::Cast { cs } = n.state
+        {
+            cs.stop_and_wait(Duration::from_millis(1500));
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -504,6 +572,9 @@ impl PlayerApp {
         }
         self.scanned = true;
         self.songs = songs;
+        if let Some(p) = self.pending_play.clone() {
+            self.play_path(&p);
+        }
         // Keep the item that's playing pointing at the current render data (probe filled in).
         if let Some(n) = self.now.as_mut()
             && let Some(r) = self.songs.iter().find(|s| s.key == n.key).and_then(|s| s.renders.iter().find(|r| r.sidecar == n.render.sidecar))
@@ -561,7 +632,7 @@ impl PlayerApp {
         }
     }
 
-    fn poll(&mut self) {
+    pub(crate) fn poll(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Scanned(songs) => self.on_scanned(songs),
@@ -680,7 +751,7 @@ impl PlayerApp {
         }
     }
 
-    fn keyboard(&mut self, ctx: &egui::Context) {
+    pub(crate) fn keyboard(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -724,9 +795,11 @@ impl PlayerApp {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Atmosify Player").size(17.0).strong().color(theme::ACCENT));
-            ui.separator();
-            if ui.button(format!("📁 {}", tilde(&self.folder()))).on_hover_text("The folder to watch (and its subfolders). Click to change.").clicked() {
+            if !self.embedded {
+                ui.label(RichText::new("Atmosify Player").size(17.0).strong().color(theme::ACCENT));
+                ui.separator();
+            }
+            if ui.button(format!("📁 {}", tilde(&self.folder()))).on_hover_text("The folder to watch (and its subfolders): the Atmosify folder. Click to change.").clicked() {
                 self.pick_folder();
             }
             let n = self.songs.len();
@@ -1238,38 +1311,22 @@ impl eframe::App for Gui {
         if let Some(s) = &mut self.1 {
             s.tick(&ctx, app);
         }
-        egui::Panel::top("player-top").show(ui, |ui| {
-            ui.add_space(5.0);
-            app.top_bar(ui);
-            ui.add_space(4.0);
-        });
-        egui::Panel::bottom("player-transport").show(ui, |ui| {
-            ui.add_space(6.0);
-            app.transport(ui);
-            ui.add_space(6.0);
-        });
-        egui::CentralPanel::default().show(ui, |ui| app.list(ui));
-        app.dialogs(&ctx);
-        app.toasts(&ctx);
+        app.show(ui);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.1.is_none() {
-            eframe::set_value(storage, SETTINGS_KEY, &self.0.settings);
+            self.0.save(storage);
         }
     }
 
-    /// Stop a cast before the media server goes away with the process.
     fn on_exit(&mut self) {
-        if let Some(n) = self.0.now.take()
-            && let State::Cast { cs } = n.state
-        {
-            cs.stop_and_wait(Duration::from_millis(1500));
-        }
+        self.0.on_exit();
     }
 }
 
-fn main() -> eframe::Result {
+/// `atmosify-player`: the Library in its own window.
+pub(crate) fn run_standalone() -> eframe::Result {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,atmosify=info".into()))
         .init();
@@ -1285,7 +1342,9 @@ fn main() -> eframe::Result {
         "Atmosify Player",
         options,
         Box::new(|cc| {
-            let app = PlayerApp::new(cc);
+            theme::apply(&cc.egui_ctx);
+            let folder = std::env::args_os().nth(1).map(PathBuf::from);
+            let app = PlayerApp::new(&cc.egui_ctx, cc.storage, folder);
             let shot = std::env::var_os("ATMOSIFY_SCREENSHOT").map(|p| Shot { path: p.into(), idle: 0, requested: false, done: Default::default() });
             Ok(Box::new(Gui(app, shot)))
         }),

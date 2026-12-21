@@ -10,7 +10,7 @@ running, and what is implemented so far.
 Rust ≥ 1.95 (edition 2024), `alsa-lib-devel`, and `ffmpeg`/`ffprobe` on `PATH` (Fedora: `ffmpeg-free`).
 
 ```sh
-cargo build --release            # target/release/atmosify, atmosify-gui and atmosify-player
+cargo build --release            # target/release/atmosify, atmosify-gui (+ --checkout) and atmosify-player
 cargo test --workspace           # includes the sum-preservation null tests (DSP and stems)
 ```
 
@@ -25,7 +25,8 @@ tools/install.sh --no-build    # install what target/release already holds
 tools/install.sh --uninstall   # remove it (settings, models, caches and renders stay)
 ```
 
-It installs `atmosify-gui`, `atmosify-player` and the `atmosify` CLI. Run it again after every
+It installs `atmosify-gui` (the app, with its Atmosify, Store and Library tabs), `atmosify-player`
+(the Library in a window of its own) and the `atmosify` CLI. Run it again after every
 change: each run builds the current source and replaces the whole install, so there's only ever
 one version. Nothing needs sudo:
 
@@ -69,11 +70,11 @@ folder Atmosify searches (nothing system-wide):
 
 ## Run
 
-### The everyday flow: Atmosify a song, play it in the Player
+### The everyday flow: Atmosify a song, play it in the Library
 
 ```sh
-atmosify-gui                                       # Simple mode: song, Faithful ↔ Wow slider, Atmosify
-atmosify-player [folder]                           # (or ▶ Player in the GUI) plays what lands in ~/Music/atmosify
+atmosify-gui                                       # tabs: ✦ Atmosify · 🛒 Store · ▶ Library
+atmosify-player [folder]                           # the Library tab on its own (optional)
 ```
 
 1. In **atmosify-gui** (Simple mode, the default), the **Atmosify folder** at the top is where
@@ -83,8 +84,8 @@ atmosify-player [folder]                           # (or ▶ Player in the GUI) 
 2. Choose what to **Make**: *Dolby Atmos (AWS)* (the default: ≈ $0.01 per minute of audio, shown on
    the button), *5.1.2-RH lossless* (FLAC, free and local), or *Both*. Press **✦ Atmosify**. If the
    stems are still separating it waits for them, then renders into the Atmosify folder.
-3. The **Atmosify Player** (its folder defaults to `~/Music/atmosify` too, and is changed with the
-   📁 button; ▶ Player opens it on the GUI's folder) lists the render the moment it finishes
+3. The **▶ Library** tab (the player; it plays the Atmosify folder, `~/Music/atmosify`, and its
+   📁 button changes the same folder; ▶ Play under a finished render opens it) lists the render the moment it finishes
    (*NEW*, selected). Double-click the song to play its best version for the output, or click a
    version: Atmos `.mp4`s are bitstreamed to the AVR (expect "Dolby Atmos"), PCM renders go out as
    8-ch HDMI, and *System default* plays a stereo downmix. Pick the output at the top right; the
@@ -113,30 +114,31 @@ offered, which leaves out the Yamahas' DLNA/AirPlay inputs. Needs `avahi-browse`
 
 Player keys: `Space` play/pause · `Enter` play the selected song · `↑` `↓` select · `←` `→` ±10 s.
 
-### Buy a song: the Atmosify Store (docs/shop-design.md)
+### Buy a song: the 🛒 Store tab (docs/shop-design.md)
 
-```sh
-atmosify-store [--search "bad computer riddle"]    # (or 🛒 Store in the GUI, or the menu)
-```
-
-1. **Search** on the left. Each song lists every store's lossless offer: **Bandcamp** with its real
+1. **Search** in the Store tab. Each song lists every store's lossless offer: **Bandcamp** with its real
    price (FLAC, WAV, AIFF, ALAC), **Beatport**, **Qobuz** and **Traxsource** as links, and
    **SoundScout** for Monstercat songs (a subscription). A Beatport price you have seen on its page
    shows up in later searches too (*seen*). ★ *best* marks the cheapest definite lossless price.
    ▶ on the cover plays a preview.
-2. **Buy** (or **Open**) shows the store's own page on the right, in the Store's browser. Sign in
-   once per store (it remembers you), pay on the store's page (Atmosify never sees it; the address
-   bar shows where you are) and download the **lossless** file.
+2. **Buy** (or **Open**) shows the store's own page in Atmosify's **checkout window** (an embedded
+   browser; it's `atmosify-gui --checkout`, a second window of the same app, because the main
+   window can't host a web page on Wayland). Sign in once per store (it remembers you), pay on the
+   store's page (Atmosify never sees it; the address bar shows where you are) and download the
+   **lossless** file. On Beatport the listed price is the MP3: add the FLAC/WAV upgrade.
 3. The download comes straight back: filed under `~/Music/<Artist>/<Album>/` (WAV/AIFF packed to
    FLAC, checked bit-exact; the purchase names an untagged file), then atmosified with the recipe at
    the top (**Atmosify as** Max Faithful / Balanced / Max Wow, **Make** Dolby Atmos (AWS) /
-   5.1.2-RH / Both) into `~/Music/atmosify`. **Activity** shows each stage; **▶ Play** opens the
-   Player, where it is *NEW*. Songs already in your library get **✦ Atmosify** instead of Buy.
+   5.1.2-RH / Both; the same setting as the Atmosify tab's slider and *Make*) into `~/Music/atmosify`.
+   **Activity** shows each stage; **▶ Play** switches to the Library and plays it. Songs already in
+   your library get **✦ Atmosify** instead of Buy.
 
-Closing the Store mid-render keeps it going in the background until the queue is done. Real Atmos
-renders stop at `aws_monthly_cap_usd` (default $5/month) and wait for *Render anyway*.
+While the app is open it also files and atmosifies lossless downloads that land in `~/Downloads`
+(from any store or browser), and renders what's queued. Quitting mid-render asks first; the render
+runs again next time. Real Atmos renders stop at `aws_monthly_cap_usd` (default $5/month) and wait
+for *Render anyway*.
 
-The same pipeline works without the Store: `atmosify inbox watch` (or `atmosify inbox service
+The same pipeline works without the app: `atmosify inbox watch` (or `atmosify inbox service
 --install`, a systemd user unit) files and atmosifies lossless downloads that land in `~/Downloads`
 from any store and any browser; `atmosify import FILE|ZIP…` does it by hand; `atmosify search …`
 is the Store's search in a terminal. Settings: `~/.config/atmosify/shop.toml`.
@@ -234,9 +236,8 @@ Hatched = the analysis is unsure. *Import… / Export… / Reset* sit above the 
 | `crates/dsp` | √Hann STFT engine (segment-parallel, COLA-checked), RBJ biquads / LR4, velvet-noise decorrelator, BS.1770-4 loudness + 4× true peak, offline linked TP limiter, glue, punch, split-band de-esser, TPDF dither, pink noise, binaural virtualizer |
 | `crates/engine` | **structure analysis** (`analysis/`: features, rhythm, structure, events, import), the **Director** and motion (`director`), **real Atmos** (`atmos`: AWS MediaConvert via the AWS CLI) and IEC 61937 **bitstream** playback, ffprobe/ffmpeg ingest + rubato resampling + decode cache, source QA, configurable sum-preserving splitter (PAE, pan slices, HPSS pads, bands), the render **library** (sidecar-indexed, for the Player), the HDMI **handoff** between apps, **Google Cast** output (`cast/`: Avahi discovery, token-guarded range HTTP server, Cast v2 client), **neural separation** (`separate/`: model registry, HTDemucs via ONNX Runtime, CUDA/CPU, stem cache), **stems** (Wiener consistency, residual, per-stem splits, activity, crash events), allocentric panner, placement engine (DSP-only + stems, element accents, overrides) + Classic Matrix, chunk-parallel renderer, remaster/master, ALSA hw playback with chmap set/readback, HDMI/ELD detection, export (FLAC/WAV + sidecar), QC, testgen, knob journal + snapshots |
 | `crates/cli` | `atmosify` |
-| `crates/gui` | `atmosify-gui` (Simple + Advanced modes) and `atmosify-player` (egui/eframe 0.38, wgpu, Wayland) |
+| `crates/gui` | `atmosify-gui` (egui/eframe 0.38, wgpu, Wayland): the **Atmosify** tab (Simple + Advanced modes), the **Store** tab (`store_tab`), the **Library** tab (`player/`, also the standalone `atmosify-player`), and the checkout window (`checkout/`: tao + wry/WebKitGTK, `atmosify-gui --checkout`, with the Beatport page reader) |
 | `crates/shop` | Store search (iTunes metadata, Bandcamp prices, store links, prices seen on pages), Wants, the Downloads inbox (polling, safe unzip, lossless gate, WAV → FLAC bit-exact, tags), the source library, the render queue (Simple mode's recipe, monthly AWS cap) |
-| `crates/store` | `atmosify-store`: tao + wry (WebKitGTK) window; Atmosify's page on the left (`atmosify://`), the stores' own pages on the right in a persistent profile, downloads caught and handed to the shop |
 | `presets/` | `anchors.toml` (Max Faithful / Balanced / Max Wow), `catalog.toml` (the strategy list), `accents.toml` (accent rules), `director.toml` (per-section deltas, motion, attacks) — embedded at build time; user presets go in `~/.config/atmosify/presets/` |
 | `rooms/` | `living-room-v6a.toml` (RP II positions, height HPF, live = 5.1.2-RH on the S90H/V6A link) |
 | `models/` | `manifest.toml`: separation models, upstream weights + sha256 (no weights in the repo) |

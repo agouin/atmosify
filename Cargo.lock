@@ -315,15 +315,20 @@ dependencies = [
  "anyhow",
  "atmosify-core",
  "atmosify-engine",
+ "atmosify-shop",
  "crossbeam-channel",
  "directories",
  "eframe",
+ "gtk",
+ "image",
  "parking_lot",
  "rfd",
  "serde",
  "serde_json",
+ "tao",
  "tracing",
  "tracing-subscriber",
+ "wry",
 ]
 
 [[package]]
@@ -341,25 +346,6 @@ dependencies = [
  "tracing",
  "ureq",
  "zip",
-]
-
-[[package]]
-name = "atmosify-store"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "atmosify-core",
- "atmosify-engine",
- "atmosify-shop",
- "blake3",
- "gtk",
- "serde",
- "serde_json",
- "tao",
- "tracing",
- "tracing-subscriber",
- "webkit2gtk",
- "wry",
 ]
 
 [[package]]
@@ -2389,6 +2375,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@
 //! is the one path every store shares (DS2).
 
 pub mod config;
+pub mod downloads;
 pub mod http;
 pub mod import;
 pub mod inbox;

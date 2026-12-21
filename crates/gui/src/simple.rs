@@ -1,5 +1,5 @@
 //! Simple mode (DESIGN §14.2), the default view: pick a song, set the Faithful ↔ Wow slider,
-//! preview it, and Atmosify it into the Atmosify folder, where the Player picks it up. Advanced mode
+//! preview it, and Atmosify it into the Atmosify folder, where the Library tab picks it up. Advanced mode
 //! (every knob) is one click away and shares all state.
 
 use std::path::Path;
@@ -43,13 +43,11 @@ fn muted(text: impl Into<String>) -> RichText {
 
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Atmosify").size(17.0).strong().color(theme::ACCENT));
-        ui.separator();
         ui.label(RichText::new("Atmosify folder").color(theme::MUTED));
         let dir = app.folder();
         if ui
             .button(format!("📁 {}", tilde(&dir)))
-            .on_hover_text("Renders go here, and the Player plays from here (point it at the same folder). Click to change.")
+            .on_hover_text("Renders go here, and the Library tab plays from here. Click to change.")
             .clicked()
         {
             app.pick_folder();
@@ -57,20 +55,6 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Advanced ▸").on_hover_text("Every knob, the timeline, per-layer edits, all export formats").clicked() {
                 app.set_mode(Mode::Advanced);
-            }
-            if ui
-                .button(RichText::new("▶ Player").strong())
-                .on_hover_text(format!("Open the Atmosify Player on {}: finished renders show up there as they land", tilde(&app.folder())))
-                .clicked()
-            {
-                app.open_player();
-            }
-            if ui
-                .button(RichText::new("🛒 Store").strong())
-                .on_hover_text("Find songs across stores, buy the lossless download, and get it atmosified and into the Player")
-                .clicked()
-            {
-                app.open_store();
             }
         });
     });
@@ -446,14 +430,14 @@ fn output_card(ui: &mut Ui, app: &mut App) {
                 _ => "≈ $0.01 per minute of audio".into(),
             };
             ui.label(muted(format!(
-                "Dolby Atmos (DD+ JOC, .mp4): a {feed} mix encoded by Dolby's encoder in AWS MediaConvert · {cost}, billed to your AWS account · ~1–2 min. The Player bitstreams it to the AVR."
+                "Dolby Atmos (DD+ JOC, .mp4): a {feed} mix encoded by Dolby's encoder in AWS MediaConvert · {cost}, billed to your AWS account · ~1–2 min. The Library bitstreams it to the AVR."
             )));
         }
         if out != SimpleOutput::Atmos {
             ui.label(muted(format!("{live} lossless (24-bit FLAC): plays as 8-channel PCM over HDMI; keep the AVR in Straight.")));
         }
         if out == SimpleOutput::Both {
-            ui.label(muted("The AVR plays Atmos at its dialnorm, about 20 dB quieter than the PCM file; the Player level-matches them."));
+            ui.label(muted("The AVR plays Atmos at its dialnorm, about 20 dB quieter than the PCM file; the Library level-matches them."));
         }
         ui.horizontal(|ui| {
             ui.label(muted(format!("Saves to {}", tilde(&app.folder()))));
@@ -515,9 +499,10 @@ fn action(ui: &mut Ui, app: &mut App) {
             }
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 300.0).max(0.0) / 2.0);
-                ui.label(muted("Ready in the Player"));
-                if ui.small_button("▶ Open Player").clicked() {
-                    app.open_player();
+                ui.label(muted("Ready in the Library"));
+                if ui.small_button("▶ Play").clicked() {
+                    let play = files.iter().find(|f| f.extension().is_some_and(|e| e == "mp4")).or(files.first()).cloned();
+                    app.open_library(play);
                 }
                 if ui.small_button("📁 Show folder").clicked()
                     && let Some(d) = files.first().and_then(|f| f.parent())

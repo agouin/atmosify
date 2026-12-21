@@ -18,6 +18,12 @@ pub fn agent() -> &'static ureq::Agent {
     })
 }
 
+/// GET a small file (cover art), at most `limit` bytes.
+pub fn get_bytes(url: &str, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let mut r = agent().get(url).call()?;
+    Ok(r.body_mut().with_config().limit(limit).read_to_vec()?)
+}
+
 /// `a b&c` → `a%20b%26c` (RFC 3986 unreserved characters kept).
 pub fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);

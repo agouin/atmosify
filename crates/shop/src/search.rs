@@ -85,7 +85,7 @@ pub struct Song {
     bandcamp: Vec<BcOffer>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Results {
     pub songs: Vec<Song>,
     /// Sources that failed this time (the rest still answered).
