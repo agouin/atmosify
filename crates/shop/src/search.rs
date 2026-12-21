@@ -258,7 +258,8 @@ impl Song {
                 ..link("soundscout", "SoundScout", "WAV · FLAC", "https://www.soundscout.com/".into(), Some("Monstercat's catalogue, by subscription"))
             });
         }
-        let beatport = link("beatport", "Beatport", "WAV · AIFF", format!("https://www.beatport.com/search/tracks?q={}", encode(&q)), None);
+        // Beatport's listed price is the MP3; lossless is a paid upgrade at checkout.
+        let beatport = link("beatport", "Beatport", "FLAC · WAV · AIFF as a paid upgrade", format!("https://www.beatport.com/search/tracks?q={}", encode(&q)), Some("MP3 unless you add the lossless upgrade"));
         let qobuz = link("qobuz", "Qobuz", "FLAC", format!("https://www.qobuz.com/us-en/search/tracks/{}", encode(&q)), None);
         let trax = link("traxsource", "Traxsource", "WAV · AIFF", format!("https://www.traxsource.com/search?term={}", encode(&q)), None);
         if electronic {
@@ -278,7 +279,7 @@ impl Song {
                 o.per = Some("track");
                 o.url = s.url.clone();
                 o.note = Some(match o.store {
-                    "beatport" => "seen on its page · WAV/AIFF may cost a little more at checkout".into(),
+                    "beatport" => "seen on its page; that's the MP3 price, add the FLAC/WAV upgrade at checkout".into(),
                     _ => "seen on its page".into(),
                 });
             }

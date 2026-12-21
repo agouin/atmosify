@@ -165,6 +165,9 @@ impl App {
             let outs = app.shop.import_download(&d.path, d.want, recipe, &app.log());
             let (state, note) = match outs.first() {
                 Some(Outcome::Filed { .. }) | Some(Outcome::Duplicate { .. }) => ("filed", outs.iter().map(|o| o.describe()).collect::<Vec<_>>().join("; ")),
+                Some(o @ Outcome::Rejected { .. }) if d.url.contains("beatport") => {
+                    ("not used", format!("{}. Beatport sells the MP3 by default: add the FLAC/WAV upgrade to the purchase, then download that", o.describe()))
+                }
                 Some(o) => ("not used", o.describe()),
                 None => ("failed", "couldn't import it (see Activity)".to_string()),
             };
