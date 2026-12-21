@@ -25,7 +25,7 @@ tools/install.sh --no-build    # install what target/release already holds
 tools/install.sh --uninstall   # remove it (settings, models, caches and renders stay)
 ```
 
-It installs `atmosify-gui` (the app, with its Atmosify, Store and Library tabs), `atmosify-player`
+It installs `atmosify-gui` (the app, with its Studio, Store and Library tabs), `atmosify-player`
 (the Library in a window of its own) and the `atmosify` CLI. Run it again after every
 change: each run builds the current source and replaces the whole install, so there's only ever
 one version. Nothing needs sudo:
@@ -73,11 +73,11 @@ folder Atmosify searches (nothing system-wide):
 ### The everyday flow: Atmosify a song, play it in the Library
 
 ```sh
-atmosify-gui                                       # tabs: ✦ Atmosify · 🛒 Store · ▶ Library
+atmosify-gui                                       # tabs: ✦ Studio · 🛒 Store · ▶ Library
 atmosify-player [folder]                           # the Library tab on its own (optional)
 ```
 
-1. In **atmosify-gui** (Simple mode, the default), the **Atmosify folder** at the top is where
+1. In the **✦ Studio** tab (Simple mode, the default), the **Atmosify folder** at the top is where
    renders go (`~/Music/atmosify` by default; click to change it). Drop a song on the window or
    click to pick one, and move the **Faithful ↔ Wow** slider. *Preview*
    plays it live on the AVR, re-rendered as you move the slider; *Original / Atmosified* is the A/B.
@@ -129,7 +129,7 @@ Player keys: `Space` play/pause · `Enter` play the selected song · `↑` `↓`
 3. The download comes straight back: filed under `~/Music/<Artist>/<Album>/` (WAV/AIFF packed to
    FLAC, checked bit-exact; the purchase names an untagged file), then atmosified with the recipe at
    the top (**Atmosify as** Max Faithful / Balanced / Max Wow, **Make** Dolby Atmos (AWS) /
-   5.1.2-RH / Both; the same setting as the Atmosify tab's slider and *Make*) into `~/Music/atmosify`.
+   5.1.2-RH / Both; the same setting as the Studio's slider and *Make*) into `~/Music/atmosify`.
    **Activity** shows each stage; **▶ Play** switches to the Library and plays it. Songs already in
    your library get **✦ Atmosify** instead of Buy.
 

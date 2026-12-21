@@ -1,5 +1,5 @@
 //! `atmosify-gui`: the desktop app (DESIGN §14), in three tabs:
-//! - **Atmosify**: Simple mode (one slider, the default) and Advanced mode (every knob);
+//! - **Studio**: Simple mode (one slider, the default) and Advanced mode (every knob);
 //! - **Store**: search the stores, buy, and get it atmosified (docs/shop-design.md);
 //! - **Library**: play what was made (DESIGN §14.4; also standalone as `atmosify-player`).
 //!
@@ -43,7 +43,7 @@ struct Gui {
 /// `ATMOSIFY_SHOT_SEEK=95.5` (playhead, seconds) and `ATMOSIFY_SHOT_MODE=simple|advanced` set up
 /// the state to capture. `ATMOSIFY_SHOT_FOLDER=/dir` (Atmosify folder), `ATMOSIFY_SHOT_OUTPUT=pcm|atmos|both`
 /// and `ATMOSIFY_SHOT_EXPORT=1` (press Atmosify / Render once settled, capture when it's done) test
-/// the Simple-mode flow end to end. `ATMOSIFY_SHOT_TAB=store|library` captures that tab, and
+/// the Simple-mode flow end to end. `ATMOSIFY_SHOT_TAB=studio|store|library` captures that tab, and
 /// `ATMOSIFY_SHOT_SEARCH="…"` runs a Store search first.
 struct Shot {
     path: std::path::PathBuf,
@@ -127,7 +127,7 @@ impl eframe::App for Gui {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Atmosify").size(17.0).strong().color(theme::ACCENT));
                 ui.add_space(14.0);
-                for (t, name) in [(Tab::Atmosify, "✦ Atmosify"), (Tab::Store, "🛒 Store"), (Tab::Library, "▶ Library")] {
+                for (t, name) in [(Tab::Studio, "✦ Studio"), (Tab::Store, "🛒 Store"), (Tab::Library, "▶ Library")] {
                     if ui.selectable_label(app.settings.tab == t, egui::RichText::new(name).size(15.0)).clicked() {
                         app.settings.tab = t;
                     }
@@ -142,7 +142,7 @@ impl eframe::App for Gui {
             ui.add_space(3.0);
         });
         match app.settings.tab {
-            Tab::Atmosify => {
+            Tab::Studio => {
                 app.keyboard(&ctx);
                 match app.settings.mode {
                     app::Mode::Simple => {
@@ -334,7 +334,7 @@ fn main() -> eframe::Result {
                 match std::env::var("ATMOSIFY_SHOT_TAB").as_deref() {
                     Ok("store") => app.settings.tab = Tab::Store,
                     Ok("library") => app.settings.tab = Tab::Library,
-                    _ => app.settings.tab = Tab::Atmosify,
+                    _ => app.settings.tab = Tab::Studio,
                 }
                 if let Ok(q) = std::env::var("ATMOSIFY_SHOT_SEARCH") {
                     store.start_search(q);

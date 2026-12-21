@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install (or update) Atmosify for this user: atmosify-gui (the app: Atmosify, Store and Library
+# Install (or update) Atmosify for this user: atmosify-gui (the app: Studio, Store and Library
 # tabs), atmosify-player (the Library in its own window) and the atmosify CLI
 # (the GUI points at it for the one-time `atmosify atmos setup`).
 #

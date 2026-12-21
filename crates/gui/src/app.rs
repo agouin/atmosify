@@ -59,11 +59,13 @@ impl Output {
     }
 }
 
-/// The app's tabs: Atmosify (Simple / Advanced), the Store, the Library (the player).
+/// The app's tabs: Studio (Simple / Advanced), the Store, the Library (the player).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tab {
+    /// Was "Atmosify" (settings saved before the rename still load).
     #[default]
-    Atmosify,
+    #[serde(alias = "Atmosify")]
+    Studio,
     Store,
     Library,
 }
@@ -155,7 +157,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             mode: Mode::Simple,
-            tab: Tab::Atmosify,
+            tab: Tab::Studio,
             folder: None,
             simple_output: SimpleOutput::Atmos,
             // Max Wow: the in-room favourite so far (first real-Atmos listen, 2026-12-13).
@@ -1416,5 +1418,17 @@ impl App {
 
     pub fn save_settings(&self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::Tab;
+
+    #[test]
+    fn settings_saved_before_the_rename_still_load() {
+        assert_eq!(serde_json::from_str::<Tab>("\"Atmosify\"").unwrap(), Tab::Studio);
+        assert_eq!(serde_json::from_str::<Tab>("\"Studio\"").unwrap(), Tab::Studio);
+        assert_eq!(serde_json::to_string(&Tab::Studio).unwrap(), "\"Studio\"");
     }
 }

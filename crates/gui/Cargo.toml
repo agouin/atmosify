@@ -1,6 +1,6 @@
 [package]
 name = "atmosify-gui"
-description = "The Atmosify desktop app (Atmosify, Store and Library tabs) and the standalone Player"
+description = "The Atmosify desktop app (Studio, Store and Library tabs) and the standalone Player"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
