@@ -121,11 +121,13 @@ Player keys: `Space` play/pause · `Enter` play the selected song · `↑` `↓`
    **SoundScout** for Monstercat songs (a subscription). A Beatport price you have seen on its page
    shows up in later searches too (*seen*). ★ *best* marks the cheapest definite lossless price.
    ▶ on the cover plays a preview.
-2. **Buy** (or **Open**) shows the store's own page in Atmosify's **checkout window** (an embedded
-   browser; it's `atmosify-gui --checkout`, a second window of the same app, because the main
-   window can't host a web page on Wayland). Sign in once per store (it remembers you), pay on the
-   store's page (Atmosify never sees it; the address bar shows where you are) and download the
+2. **Buy** (or **Open**) shows the store's own page in the **panel on the right** of the Store tab
+   (an embedded browser). Sign in once per store (it remembers you), pay on the store's page
+   (Atmosify never sees it; the address above the page shows where you are) and download the
    **lossless** file. On Beatport the listed price is the MP3: add the FLAC/WAV upgrade.
+   The panel is an X11 window inside the app's, so the app runs through **XWayland** (crisp with
+   GNOME's native XWayland scaling). `ATMOSIFY_WAYLAND=1 atmosify-gui` keeps native Wayland; store
+   pages then open in a separate checkout window (`atmosify-gui --checkout`).
 3. The download comes straight back: filed under `~/Music/<Artist>/<Album>/` (WAV/AIFF packed to
    FLAC, checked bit-exact; the purchase names an untagged file), then atmosified with the recipe at
    the top (**Atmosify as** Max Faithful / Balanced / Max Wow, **Make** Dolby Atmos (AWS) /

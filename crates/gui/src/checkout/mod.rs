@@ -1,7 +1,11 @@
-//! The checkout window (`atmosify-gui --checkout`, docs/shop-design.md §4.13): the stores' own pages
-//! in an embedded WebKit browser, opened by the Store tab's Buy. It is a separate process of the
-//! same app because the main window (egui on Wayland) cannot host a GTK widget. Sign-ins persist in
-//! `~/.local/share/atmosify/store-web/`, and you pay on the store's page; Atmosify never sees it.
+//! The store browser (docs/shop-design.md §4.13): the stores' own pages in WebKitGTK, where you sign
+//! in (once per store; the profile persists in `~/.local/share/atmosify/store-web/`) and pay on the
+//! store's page; Atmosify never sees it. Two homes share the code here:
+//!
+//! - **The Store tab's panel** (`embed`): the page is an X11 child of the app window, which is why
+//!   the app runs through XWayland when it can (no foreign widget can live in a Wayland window).
+//! - **The checkout window** (`atmosify-gui --checkout`, this module's `run`): a window of its own,
+//!   the fallback when the app window can't host the panel.
 //!
 //! - Commands arrive on stdin from the Store tab, one JSON line each:
 //!   `{"open": URL, "want": ID, "make": "atmos", "slider": 1.0}`.
@@ -10,6 +14,7 @@
 //!   tab can show it.
 //! - Prices on pages with a reader (Beatport) are recorded in `prices.json`.
 
+pub(crate) mod embed;
 mod pages;
 
 use std::io::BufRead;
@@ -27,7 +32,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::unix::WindowExtUnix;
 use tao::window::WindowBuilder;
-use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebViewBuilder, WebViewBuilderExtUnix};
+use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder, WebViewBuilderExtUnix};
 
 /// A command from the Store tab.
 #[derive(Debug, Clone, Deserialize)]
@@ -45,15 +50,75 @@ enum UserEvent {
     Raise,
 }
 
-/// What the window is buying for: the Want behind the current page, and the recipe.
-struct Current {
-    want: Option<u64>,
-    recipe: Recipe,
+/// What the browser is buying for: the Want behind the current page, and the recipe.
+pub(crate) struct Current {
+    pub want: Option<u64>,
+    pub recipe: Recipe,
 }
 
 thread_local! {
-    /// Store pages that finished loading and have a price reader.
-    static READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Store pages with a price reader that finished loading, and when.
+    static READ: std::cell::RefCell<Vec<(String, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The store browser's profile (cookies: stores remember you), next to the shop's state.
+pub(crate) fn web_context(shop: &Shop) -> Result<WebContext> {
+    let web_dir = shop.home.state.parent().context("no data directory")?.join("store-web");
+    std::fs::create_dir_all(&web_dir)?;
+    Ok(WebContext::new(Some(web_dir)))
+}
+
+/// A store browser: downloads go to the shop (with the current Want and recipe), checkout popups
+/// open as windows, and pages with a price reader are queued for `read_prices`. `on_url` hears
+/// each new address.
+pub(crate) fn builder<'a>(ctx: &'a mut WebContext, shop: Arc<Shop>, current: Arc<Mutex<Current>>, on_url: impl Fn(&str) + 'static) -> WebViewBuilder<'a> {
+    let pending: Arc<Mutex<Vec<(String, u64)>>> = Arc::default();
+    let (p1, p2) = (pending.clone(), pending);
+    let (s1, c1, s2, c2) = (shop.clone(), current.clone(), shop, current);
+    WebViewBuilder::new_with_web_context(ctx)
+        .with_download_started_handler(move |url, path| {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
+            let dir = s1.home.file("incoming");
+            let _ = std::fs::create_dir_all(&dir);
+            let dest = atmosify_shop::unzip::unique(&dir.join(atmosify_shop::library::component(&name)));
+            let want = c1.lock().unwrap().want;
+            match downloads::start(&s1.home, &url, &name, dest.clone(), want) {
+                Ok(id) => p1.lock().unwrap().push((url, id)),
+                Err(e) => tracing::warn!("recording a download: {e:#}"),
+            }
+            *path = dest;
+            true
+        })
+        .with_download_completed_handler(move |url, path, ok| {
+            let Some(id) = p2.lock().unwrap().iter().rev().find(|(u, _)| *u == url).map(|(_, id)| *id) else { return };
+            finished(&s2, &c2, id, &url, path, ok);
+        })
+        // Checkout popups (PayPal and the like) open as real windows.
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Allow)
+        .with_on_page_load_handler(move |ev, url| {
+            if url.is_empty() {
+                return;
+            }
+            if matches!(ev, PageLoadEvent::Finished) && pages::reader_for(&url).is_some() {
+                READ.with(|r| r.borrow_mut().push((url.clone(), Instant::now())));
+            }
+            on_url(&url);
+        })
+}
+
+/// Read prices off pages that have settled (Beatport renders client-side): call it now and then.
+pub(crate) fn read_prices(webview: &WebView, shop: &Arc<Shop>) {
+    let due: Vec<String> = READ.with(|r| {
+        let mut r = r.borrow_mut();
+        let (due, wait): (Vec<_>, Vec<_>) = r.drain(..).partition(|(_, at)| at.elapsed() >= Duration::from_millis(1200));
+        *r = wait;
+        due.into_iter().map(|(u, _)| u).collect()
+    });
+    for url in due {
+        let Some(js) = pages::reader_for(&url) else { continue };
+        let s = shop.clone();
+        let _ = webview.evaluate_script_with_callback(js, move |r| record_prices(&s, &url, &r));
+    }
 }
 
 /// `atmosify-gui --checkout [JSON command]`: the first page comes as an argument, later ones on stdin.
@@ -118,50 +183,16 @@ pub fn run(first: Option<String>) -> Result<()> {
     toolbar.pack_end(&hint, false, false, 8);
     vbox.pack_start(&toolbar, false, false, 0);
 
-    // Next to the shop's state (~/.local/share/atmosify/store-web): cookies, so stores remember you.
-    let web_dir = shop.home.state.parent().context("no data directory")?.join("store-web");
-    std::fs::create_dir_all(&web_dir)?;
-    let mut ctx = WebContext::new(Some(web_dir));
+    let mut ctx = web_context(&shop)?;
     let store_url = Arc::new(Mutex::new(String::new()));
-    let (s1, c1) = (shop.clone(), current.clone());
-    let (s2, c2) = (shop.clone(), current.clone());
     let (addr, lock_icon, url_now) = (address.clone(), lock.clone(), store_url.clone());
     let first_url = first.as_ref().map(|c| c.open.clone()).unwrap_or_else(|| "https://bandcamp.com/".into());
-    let pending: Arc<Mutex<Vec<(String, u64)>>> = Arc::default();
-    let p1 = pending.clone();
-    let p2 = pending.clone();
-    let webview = WebViewBuilder::new_with_web_context(&mut ctx)
-        .with_url(first_url)
-        .with_download_started_handler(move |url, path| {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
-            let dir = s1.home.file("incoming");
-            let _ = std::fs::create_dir_all(&dir);
-            let dest = atmosify_shop::unzip::unique(&dir.join(atmosify_shop::library::component(&name)));
-            let want = c1.lock().unwrap().want;
-            match downloads::start(&s1.home, &url, &name, dest.clone(), want) {
-                Ok(id) => p1.lock().unwrap().push((url, id)),
-                Err(e) => tracing::warn!("recording a download: {e:#}"),
-            }
-            *path = dest;
-            true
-        })
-        .with_download_completed_handler(move |url, path, ok| {
-            let Some(id) = p2.lock().unwrap().iter().rev().find(|(u, _)| *u == url).map(|(_, id)| *id) else { return };
-            finished(&s2, &c2, id, &url, path, ok);
-        })
-        // Checkout popups (PayPal and the like) open as real windows.
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Allow)
-        .with_on_page_load_handler(move |ev, url| {
-            if url.is_empty() {
-                return;
-            }
-            if matches!(ev, PageLoadEvent::Finished) && pages::reader_for(&url).is_some() {
-                READ.with(|r| r.borrow_mut().push(url.clone()));
-            }
-            addr.set_text(&url);
-            lock_icon.set_from_icon_name(Some(if url.starts_with("https://") { "channel-secure-symbolic" } else { "channel-insecure-symbolic" }), gtk::IconSize::Button);
-            *url_now.lock().unwrap() = url;
-        })
+    let webview = builder(&mut ctx, shop.clone(), current.clone(), move |url| {
+        addr.set_text(url);
+        lock_icon.set_from_icon_name(Some(if url.starts_with("https://") { "channel-secure-symbolic" } else { "channel-insecure-symbolic" }), gtk::IconSize::Button);
+        *url_now.lock().unwrap() = url.to_string();
+    })
+    .with_url(first_url)
         .build_gtk(vbox)
         .context("creating the store browser")?;
     let webview = Rc::new(webview);
@@ -187,12 +218,8 @@ pub fn run(first: Option<String>) -> Result<()> {
         });
         // Read prices off store pages once they've settled (Beatport renders client-side).
         let (w, s) = (webview.clone(), shop.clone());
-        gtk::glib::timeout_add_local(Duration::from_millis(1500), move || {
-            for url in READ.with(|r| r.borrow_mut().drain(..).collect::<Vec<_>>()) {
-                let Some(js) = pages::reader_for(&url) else { continue };
-                let s = s.clone();
-                let _ = w.evaluate_script_with_callback(js, move |r| record_prices(&s, &url, &r));
-            }
+        gtk::glib::timeout_add_local(Duration::from_millis(500), move || {
+            read_prices(&w, &s);
             gtk::glib::ControlFlow::Continue
         });
     }
@@ -235,7 +262,7 @@ pub fn run(first: Option<String>) -> Result<()> {
 }
 
 /// A download ended: file it on a worker thread (the GUI's runner renders it).
-fn finished(shop: &Arc<Shop>, current: &Arc<Mutex<Current>>, id: u64, url: &str, path: Option<std::path::PathBuf>, ok: bool) {
+pub(crate) fn finished(shop: &Arc<Shop>, current: &Arc<Mutex<Current>>, id: u64, url: &str, path: Option<std::path::PathBuf>, ok: bool) {
     let rec = downloads::load(&shop.home).ok().and_then(|d| d.items.into_iter().find(|x| x.id == id));
     let Some(rec) = rec else { return };
     let path = path.unwrap_or(rec.path.clone());
@@ -262,7 +289,7 @@ fn finished(shop: &Arc<Shop>, current: &Arc<Mutex<Current>>, id: u64, url: &str,
 }
 
 /// A page reader's result: remember the prices for later searches.
-fn record_prices(shop: &Shop, url: &str, result: &str) {
+pub(crate) fn record_prices(shop: &Shop, url: &str, result: &str) {
     let Some(store_id) = pages::store_for(url) else { return };
     let now = store::now();
     let seen: Vec<_> = pages::parse(result).into_iter().filter_map(|i| i.seen(store_id, now)).collect();
