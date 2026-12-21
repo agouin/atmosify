@@ -87,7 +87,8 @@ atmosify-player [folder]                           # (or ▶ Player in the GUI) 
    📁 button; ▶ Player opens it on the GUI's folder) lists the render the moment it finishes
    (*NEW*, selected). Double-click the song to play its best version for the output, or click a
    version: Atmos `.mp4`s are bitstreamed to the AVR (expect "Dolby Atmos"), PCM renders go out as
-   8-ch HDMI, and *System default* plays a stereo downmix. Pick the output at the top right.
+   8-ch HDMI, and *System default* plays a stereo downmix. Pick the output at the top right; the
+   Cast devices on the network are listed there too.
 
 **Advanced ▸** (top right) is the full editor: every knob, the timeline, per-layer edits, all export
 formats. It shares everything with Simple mode; changes there show as *Custom (Advanced)* next to the
@@ -101,6 +102,14 @@ level, so switching versions never jumps. With it off PCM is bit-perfect, and a 
 **One HDMI output, two apps:** the GUI's preview and the Player both open the receiver exclusively.
 Press play in either one and the other pauses and hands the output over (within half a second, even
 if its window is minimised).
+
+**Casting (v0.14):** the Output menu's *Cast* section lists the Google Cast devices on the network
+(⟳ searches again). The render goes to the device **as it is**, with nothing downmixed: the device
+fetches it from the Player and decodes it, or a TV on eARC with its digital audio output on
+*Pass-through/Auto* hands the Atmos stream to the AVR. Play, pause, seek, *Continue* and the device's
+volume work as usual; *Match levels* doesn't apply. Devices that would need a stereo downmix are not
+offered, which leaves out the Yamahas' DLNA/AirPlay inputs. Needs `avahi-browse` (Fedora:
+`avahi-tools`), and the device must reach the Player's port: a free one, or `ATMOSIFY_CAST_PORT`.
 
 Player keys: `Space` play/pause · `Enter` play the selected song · `↑` `↓` select · `←` `→` ±10 s.
 
@@ -142,6 +151,9 @@ atmosify play song.flac --preset balanced          # live 5.1.2-RH to the AVR (C
 atmosify play song.flac --original                 # the loudness-matched original instead
 atmosify play "Song [5.1.2-RH].flac"               # play an exported multichannel file as-is
 atmosify play "Song [Atmos 5.1.2-FH].mp4"          # bitstream Dolby Atmos (or any AC-3/E-AC-3/TrueHD) to the AVR
+atmosify cast list                                 # Google Cast devices on the network
+atmosify cast status "77\" OLED"                   # read-only: what it's running, its volume
+atmosify cast play "Song [Atmos 5.1.2-FH].mp4" --to "77\" OLED"   # cast the file as it is (Ctrl-C stops the device)
 atmosify render song.flac --preset max-wow --set immersion=0.8 --set center=focused \
          --layouts 5.1.2-rh,7.1.4,9.1.6,binaural,stereo --out ./out
 atmosify render Song.atmosify.toml --layouts 5.1.4 # a saved project: preset, edits, per-layer overrides, accents
@@ -220,7 +232,7 @@ Hatched = the analysis is unsure. *Import… / Export… / Reset* sit above the 
 |---|---|
 | `crates/core` | Layout registry + wire mappings (Appendix A), room profiles, the full §12 parameter schema, presets + Character anchors (`at(t)` interpolation), scene (objects with groups and automation lookups), per-layer overrides, accent rules, analysis (sections, editing helpers), Director rules, project, provenance |
 | `crates/dsp` | √Hann STFT engine (segment-parallel, COLA-checked), RBJ biquads / LR4, velvet-noise decorrelator, BS.1770-4 loudness + 4× true peak, offline linked TP limiter, glue, punch, split-band de-esser, TPDF dither, pink noise, binaural virtualizer |
-| `crates/engine` | **structure analysis** (`analysis/`: features, rhythm, structure, events, import), the **Director** and motion (`director`), **real Atmos** (`atmos`: AWS MediaConvert via the AWS CLI) and IEC 61937 **bitstream** playback, ffprobe/ffmpeg ingest + rubato resampling + decode cache, source QA, configurable sum-preserving splitter (PAE, pan slices, HPSS pads, bands), the render **library** (sidecar-indexed, for the Player), the HDMI **handoff** between apps, **neural separation** (`separate/`: model registry, HTDemucs via ONNX Runtime, CUDA/CPU, stem cache), **stems** (Wiener consistency, residual, per-stem splits, activity, crash events), allocentric panner, placement engine (DSP-only + stems, element accents, overrides) + Classic Matrix, chunk-parallel renderer, remaster/master, ALSA hw playback with chmap set/readback, HDMI/ELD detection, export (FLAC/WAV + sidecar), QC, testgen, knob journal + snapshots |
+| `crates/engine` | **structure analysis** (`analysis/`: features, rhythm, structure, events, import), the **Director** and motion (`director`), **real Atmos** (`atmos`: AWS MediaConvert via the AWS CLI) and IEC 61937 **bitstream** playback, ffprobe/ffmpeg ingest + rubato resampling + decode cache, source QA, configurable sum-preserving splitter (PAE, pan slices, HPSS pads, bands), the render **library** (sidecar-indexed, for the Player), the HDMI **handoff** between apps, **Google Cast** output (`cast/`: Avahi discovery, token-guarded range HTTP server, Cast v2 client), **neural separation** (`separate/`: model registry, HTDemucs via ONNX Runtime, CUDA/CPU, stem cache), **stems** (Wiener consistency, residual, per-stem splits, activity, crash events), allocentric panner, placement engine (DSP-only + stems, element accents, overrides) + Classic Matrix, chunk-parallel renderer, remaster/master, ALSA hw playback with chmap set/readback, HDMI/ELD detection, export (FLAC/WAV + sidecar), QC, testgen, knob journal + snapshots |
 | `crates/cli` | `atmosify` |
 | `crates/gui` | `atmosify-gui` (Simple + Advanced modes) and `atmosify-player` (egui/eframe 0.38, wgpu, Wayland) |
 | `crates/shop` | Store search (iTunes metadata, Bandcamp prices, store links, prices seen on pages), Wants, the Downloads inbox (polling, safe unzip, lossless gate, WAV → FLAC bit-exact, tags), the source library, the render queue (Simple mode's recipe, monthly AWS cap) |
@@ -236,6 +248,27 @@ Data: `~/.cache/atmosify/<blake3>/` (decoded audio, `stems/<model>-<fingerprint>
 `~/.config/atmosify/{atmos.toml, shop.toml, presets/}`, the shop's state in
 `~/.local/share/atmosify/shop/` (library, wants, queue, prices, AWS ledger, `incoming/`) and the
 Store browser's profile (cookies, so stores remember you) in `~/.local/share/atmosify/store-web/`.
+
+## Status: the Player casts, v0.14
+
+Working and tested:
+
+- **Cast output** in the Player and `atmosify cast` (DESIGN §14.4, D23), in `crates/engine/src/cast/`:
+  Avahi discovery, the token-guarded range HTTP server, and a hand-written Cast v2 client (TLS +
+  protobuf framing + the Default Media Receiver).
+  - **On the hardware (2026-12-21):** `atmosify cast play` of an `[Atmos 5.1.2-FH].mp4` to the
+    77" OLED (S90H) played, and the V6A showed **DD+ Atmos**: the TV passes the stream to the AVR
+    over eARC untouched. The TV took about 20 s to start its receiver the first time.
+  - Unit-tested: frames split across reads, Avahi's escaping, byte ranges, and over loopback that the
+    server serves published files with ranges and refuses everything else.
+  - `cast list` finds 77" OLED (S90HD), Garage (E55-E1) and Gym (V435-G0).
+  - The Player lists the Cast devices and selects one (screenshot hook `ATMOSIFY_SHOT_DEVICE=NAME`).
+
+Not yet:
+
+- Pause, seek, *Continue* and the volume slider haven't been tried from the Player GUI (the hardware
+  test was the CLI, which loads and plays).
+- Whether the TV's Cast volume (it reads 0 % while passing audio to the AVR) does anything.
 
 ## Status: Simple mode + Atmosify Player, v0.13
 

@@ -12,7 +12,7 @@ use atmosify_engine::atmos::{self, AtmosConfig};
 use atmosify_engine::export::{self, Bits, ExportOptions, FileFormat};
 use atmosify_engine::playback::{self, OutputDevice, PlayBuf, Player};
 use atmosify_engine::separate::{self, Device};
-use atmosify_engine::{Progress, SceneEdits, Target, Track, bitstream, hdmi, ingest, qc, session, testgen};
+use atmosify_engine::{Progress, SceneEdits, Target, Track, bitstream, cast, hdmi, ingest, qc, session, testgen};
 use clap::{Parser, Subcommand};
 
 mod shop;
@@ -97,6 +97,12 @@ enum Cmd {
     Atmos {
         #[command(subcommand)]
         cmd: AtmosCmd,
+    },
+    /// Google Cast devices on the network: list them, or send a render to one as it is (an
+    /// Atmos .mp4 stays DD+JOC for the TV or its AVR to decode; nothing is downmixed).
+    Cast {
+        #[command(subcommand)]
+        cmd: CastCmd,
     },
     /// Render live to the room, play an already-rendered multichannel file, or bitstream an
     /// AC-3 / E-AC-3 / Dolby Atmos (DD+JOC) / TrueHD file to the AVR (IEC 61937).
@@ -202,6 +208,27 @@ enum Cmd {
         /// File only; don't render.
         #[arg(long)]
         no_render: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CastCmd {
+    /// Find Cast devices (mDNS via Avahi).
+    List,
+    /// Read-only: what a device is running and its volume (nothing is launched or played).
+    Status {
+        /// Device name (as listed) or Cast id.
+        name: String,
+    },
+    /// Cast a file to a device as it is, and follow it until it ends (Ctrl-C stops it).
+    Play {
+        file: PathBuf,
+        /// Device name (as listed) or Cast id.
+        #[arg(long)]
+        to: String,
+        /// Start position in seconds.
+        #[arg(long, default_value_t = 0.0)]
+        start: f64,
     },
 }
 
@@ -689,6 +716,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Atmos { cmd } => atmos_cmd(cmd, &room)?,
+        Cmd::Cast { cmd } => cast_cmd(cmd)?,
         Cmd::Devices => {
             let all = hdmi::list();
             if all.is_empty() {
@@ -914,6 +942,96 @@ fn print_encoded(e: &atmos::Encoded) {
         if e.reused { " (reused a kept output)" } else { "" }
     );
     println!("{}", e.path.display());
+}
+
+// ── Google Cast (DESIGN §14.4) ────────────────────────────────────────────────────────
+
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_sigint(_: libc::c_int) {
+    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn cast_cmd(cmd: CastCmd) -> Result<()> {
+    match cmd {
+        CastCmd::List => {
+            let all = cast::discover(Duration::from_secs(6))?;
+            if all.is_empty() {
+                println!("no Cast devices found");
+            }
+            for d in all {
+                println!("{:<24} {:<10} {}:{}  id {}", d.name, d.model, d.host, d.port, d.id);
+            }
+        }
+        CastCmd::Status { name } => {
+            let d = cast::find(&name, &name)?;
+            let v = cast::receiver_status(&d)?;
+            let st = &v["status"];
+            println!("{}", d.describe());
+            let vol = &st["volume"];
+            if let Some(l) = vol["level"].as_f64() {
+                println!("  volume {:.0} %{}", l * 100.0, if vol["muted"].as_bool() == Some(true) { " (muted)" } else { "" });
+            }
+            match st["applications"].as_array() {
+                Some(apps) if !apps.is_empty() => {
+                    for a in apps {
+                        println!("  running: {} ({})", a["displayName"].as_str().unwrap_or("?"), a["appId"].as_str().unwrap_or("?"));
+                    }
+                }
+                _ => println!("  idle (no receiver app running)"),
+            }
+        }
+        CastCmd::Play { file, to, start } => {
+            let probe = ingest::probe(&file)?;
+            let d = cast::find(&to, &to)?;
+            let title = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let what = probe.profile.clone().unwrap_or_else(|| format!("{} {} ch", probe.codec, probe.channels));
+            eprintln!("Casting {} ({what}) to {} as it is", file.display(), d.describe());
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let media = cast::Media { path: file.clone(), title, subtitle: what };
+            let s = cast::Session::start(cast::Lookup::Known(d), media, start, move |e| {
+                let _ = tx.send(e);
+            });
+            let total = probe.duration_s;
+            // Ctrl-C stops the device too (exiting alone would leave it playing until it ran out
+            // of buffered audio from the server that went away).
+            // SAFETY: the handler only stores to an atomic.
+            unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t) };
+            let mut stopping = false;
+            loop {
+                if INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) && !stopping {
+                    stopping = true;
+                    eprint!("\r\x1b[Kstopping…");
+                    s.stop();
+                }
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(cast::Event::Started { describe, .. }) => eprintln!("\r\x1b[K{describe}"),
+                    Ok(cast::Event::Volume { level, muted }) => {
+                        eprintln!("\r\x1b[Kdevice volume {:.0} %{}", level * 100.0, if muted { " (muted)" } else { "" })
+                    }
+                    Ok(cast::Event::Ended(end)) => {
+                        eprintln!();
+                        match end {
+                            cast::End::Finished | cast::End::Stopped => return Ok(()),
+                            cast::End::Interrupted(why) => bail!("{why}"),
+                            cast::End::Failed(e) => bail!("{e}"),
+                        }
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(_) => bail!("the cast session ended unexpectedly"),
+                }
+                let phase = match s.phase() {
+                    cast::Phase::Starting => "starting",
+                    cast::Phase::Buffering => "buffering",
+                    cast::Phase::Paused => "paused",
+                    _ => "",
+                };
+                eprint!("\r\x1b[K{} / {} {phase}", ingest::fmt_time(s.position_s()), ingest::fmt_time(total));
+                std::io::stderr().flush().ok();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// IEC 61937 passthrough to the AVR (the Atmos files from `atmos`, or any AC-3/E-AC-3/TrueHD).

@@ -41,6 +41,8 @@ sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 signal-hook = "0.3"
 ureq = { version = "3", features = ["json"] }
+# Google Cast (TLS to the device; the system OpenSSL, already used by ort-sys's build).
+native-tls = "0.2"
 
 [profile.dev]
 opt-level = 1
