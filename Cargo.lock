@@ -319,6 +319,7 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "eframe",
+ "gdkx11",
  "gtk",
  "image",
  "parking_lot",
@@ -328,7 +329,9 @@ dependencies = [
  "tao",
  "tracing",
  "tracing-subscriber",
+ "webkit2gtk",
  "wry",
+ "x11-dl",
 ]
 
 [[package]]
