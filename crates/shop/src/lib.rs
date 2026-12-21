@@ -1,25 +1,31 @@
-//! Atmosify shop, phase S-A (docs/shop-design.md): the Downloads inbox. A lossless download is
-//! filed under the music folder and rendered as Simple mode would (real Atmos by default) into
-//! the Atmosify folder, where the Player picks it up. No network code here: buying happens in
-//! your browser (DS1), and the inbox is the one path every store shares (DS2).
+//! Atmosify shop (docs/shop-design.md): search stores (`search`), remember what you are buying
+//! (`wants`), and file each lossless download under the music folder and render it as Simple mode
+//! would (real Atmos by default) into the Atmosify folder, where the Player picks it up. Buying
+//! itself happens on the store's own pages, in the Store window or your browser (DS1); the inbox
+//! is the one path every store shares (DS2).
 
 pub mod config;
+pub mod http;
 pub mod import;
 pub mod inbox;
 pub mod library;
 pub mod pack;
+pub mod prices;
 pub mod queue;
+pub mod search;
 pub mod spend;
 pub mod store;
 pub mod tags;
+pub mod text;
 pub mod unzip;
+pub mod wants;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use atmosify_engine::Progress;
 
 pub use config::{Home, InboxAction, Make, ShopConfig};
@@ -59,22 +65,44 @@ impl Shop {
 
     /// Import files or ZIPs by hand (same gate, filing and queue as the inbox).
     pub fn import(&self, paths: &[PathBuf], action: InboxAction, render: bool, log: &Log) -> Result<()> {
+        let default = render.then(|| wants::Recipe::from(&self.cfg.render));
         for p in paths {
-            self.import_one(p, action, render, log);
+            self.import_one(p, action, default, None, log);
         }
         Ok(())
     }
 
-    fn import_one(&self, p: &Path, action: InboxAction, render: bool, log: &Log) -> Vec<Outcome> {
-        match import::import_path(&self.home, &self.cfg, p, action) {
+    /// A download the Store window caught: moved in, matched to the Want it was bought for;
+    /// one no Want claims is rendered with `recipe` (the Store's current choice).
+    pub fn import_download(&self, p: &Path, hint: Option<u64>, recipe: wants::Recipe, log: &Log) -> Vec<Outcome> {
+        self.import_one(p, InboxAction::Move, Some(recipe), hint, log)
+    }
+
+    /// Queue a filed song for rendering with a recipe (the Store's ✦ Atmosify).
+    pub fn atmosify(&self, hash: &str, recipe: wants::Recipe, log: &Log) -> Result<u64> {
+        let ix = library::Index::load(&self.home)?;
+        let e = ix.entries.get(hash).with_context(|| format!("{hash} is not in the library"))?;
+        let id = queue::enqueue_with(&self.home, e, recipe)?;
+        log(&Event::Queued { id, name: e.tags.display().unwrap_or_else(|| e.origin.clone()) });
+        Ok(id)
+    }
+
+    /// `default`: the recipe for arrivals no Want claims (`None`: file them only). Wants always
+    /// render, with their own recipe.
+    fn import_one(&self, p: &Path, action: InboxAction, default: Option<wants::Recipe>, hint: Option<u64>, log: &Log) -> Vec<Outcome> {
+        match import::import_path(&self.home, &self.cfg, p, action, hint) {
             Ok(outs) => {
                 for o in &outs {
                     log(&Event::Imported(o.clone()));
                     self.notify_import(o);
-                    if let Outcome::Filed { entry, .. } = o
-                        && render
-                    {
-                        match queue::enqueue(&self.home, &self.cfg, entry) {
+                    let (entry, recipe) = match o {
+                        Outcome::Filed { entry, want, .. } => (Some((**entry).clone()), want.as_ref().map(|w| w.recipe).or(default)),
+                        // Bought again (or already filed): render the copy we have, as the Want asks.
+                        Outcome::Duplicate { hash, want: Some(w), .. } => (library::Index::load(&self.home).ok().and_then(|ix| ix.entries.get(hash).cloned()), Some(w.recipe)),
+                        _ => (None, None),
+                    };
+                    if let (Some(entry), Some(recipe)) = (entry, recipe) {
+                        match queue::enqueue_with(&self.home, &entry, recipe) {
                             Ok(id) => log(&Event::Queued { id, name: entry.tags.display().unwrap_or_else(|| entry.origin.clone()) }),
                             Err(e) => log(&Event::Error { path: entry.path.clone(), error: format!("queueing: {e:#}") }),
                         }
@@ -93,6 +121,7 @@ impl Shop {
     /// Watch the inbox and render arrivals until `stop` (Ctrl-C) — or, with `once`, until the
     /// downloads present now are handled and the queue is empty.
     pub fn run(&self, once: bool, stop: Arc<AtomicBool>, log: Log) -> Result<()> {
+        let _runner = self.runner_lock()?.context("another Atmosify inbox is already running (the Store window or `atmosify inbox watch`)")?;
         let mut w = inbox::Watcher::new(&self.home, &self.cfg)?;
         let n = queue::recover(&self.home)?;
         if n > 0 {
@@ -109,7 +138,7 @@ impl Shop {
         while !stop.load(Ordering::Relaxed) {
             for (path, stamp) in w.poll()? {
                 log(&Event::Arrived(path.clone()));
-                let outs = self.import_one(&path, self.cfg.inbox_action, auto, &log);
+                let outs = self.import_one(&path, self.cfg.inbox_action, auto.then(|| wants::Recipe::from(&self.cfg.render)), None, &log);
                 let word = outs.first().map(|o| o.word()).unwrap_or("error");
                 w.mark(&path, stamp, word)?;
             }
@@ -129,6 +158,17 @@ impl Shop {
         let idle = AtomicBool::new(false);
         render_queue(&self.home, &self.cfg, &stop, &idle, &log, true);
         Ok(())
+    }
+
+    /// The inbox and render loop run in one process at a time: `None` when another holds them.
+    pub fn runner_lock(&self) -> Result<Option<std::fs::File>> {
+        std::fs::create_dir_all(&self.home.state)?;
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.home.file("runner.lock"))?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(f)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     fn notify_import(&self, o: &Outcome) {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/dsp", "crates/engine", "crates/shop", "crates/cli", "crates/gui"]
+members = ["crates/core", "crates/dsp", "crates/engine", "crates/shop", "crates/cli", "crates/gui", "crates/store"]
 
 [workspace.package]
 version = "0.1.0"
@@ -40,6 +40,7 @@ sha2 = "0.10"
 # Shop (docs/shop-design.md): reading ZIP downloads from stores. Inflate only (pure-Rust zlib-rs).
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 signal-hook = "0.3"
+ureq = { version = "3", features = ["json"] }
 
 [profile.dev]
 opt-level = 1

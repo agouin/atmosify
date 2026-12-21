@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Home, Make, ShopConfig};
 use crate::library::Entry;
+use crate::wants::Recipe;
 use crate::{spend, store};
 
 pub const FILE: &str = "queue.json";
@@ -66,9 +67,14 @@ pub fn load(home: &Home) -> Result<Queue> {
 /// Queue a render of a filed source with the config's recipe. An identical job already waiting
 /// or running is reused.
 pub fn enqueue(home: &Home, cfg: &ShopConfig, e: &Entry) -> Result<u64> {
+    enqueue_with(home, e, Recipe::from(&cfg.render))
+}
+
+/// Queue a render with a given recipe (a Want's).
+pub fn enqueue_with(home: &Home, e: &Entry, recipe: Recipe) -> Result<u64> {
     let now = store::now();
     let name = e.tags.display().unwrap_or_else(|| e.path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
-    let (make, slider) = (cfg.render.make, cfg.render.slider);
+    let (make, slider) = (recipe.make, recipe.slider);
     store::update(home, FILE, |q: &mut Queue| {
         if let Some(j) = q.jobs.iter().find(|j| j.hash == e.hash && j.make == make && j.slider == slider && matches!(j.state, JobState::Queued | JobState::Running)) {
             return j.id;

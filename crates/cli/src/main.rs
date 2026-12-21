@@ -186,6 +186,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: shop::InboxCmd,
     },
+    /// Search the stores: songs with each store's lossless offer and price (the Store window's search).
+    Search {
+        query: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// File lossless songs (or album ZIPs) into the library as the inbox does, and render them.
     Import {
         #[arg(required = true)]
@@ -617,6 +623,7 @@ fn main() -> Result<()> {
                 println!("{q:<6} → {}", separate::plan_for(q).map(|p| p.describe()).unwrap_or_else(|| "(no model installed)".into()));
             }
         }
+        Cmd::Search { query, json } => return shop::search(&query.join(" "), json),
         Cmd::Inbox { cmd } => return shop::inbox(cmd, &cli.room, &cli.sep_device),
         Cmd::Import { files, copy, no_render } => return shop::import(files, copy, no_render, &cli.room, &cli.sep_device),
         Cmd::Bench { file, preset } => {

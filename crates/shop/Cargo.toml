@@ -17,3 +17,4 @@ tracing.workspace = true
 blake3.workspace = true
 directories.workspace = true
 zip.workspace = true
+ureq.workspace = true

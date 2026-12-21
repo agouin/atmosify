@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install (or update) Atmosify for this user: atmosify-gui, atmosify-player and the atmosify CLI
+# Install (or update) Atmosify for this user: atmosify-gui, atmosify-player, atmosify-store and
+# the atmosify CLI
 # (the GUI points at it for the one-time `atmosify atmos setup`).
 #
 #   tools/install.sh               build this source tree (release) and install it
@@ -11,7 +12,7 @@
 # survive). Per user, no sudo; PREFIX (default ~/.local) moves it:
 #   $PREFIX/lib/atmosify/                    the binaries, ONNX Runtime's provider libraries, VERSION
 #   $PREFIX/bin/atmosify{,-gui,-player}      launchers
-#   $PREFIX/share/applications/atmosify{,-player}.desktop
+#   $PREFIX/share/applications/atmosify{,-player,-store}.desktop
 #   $PREFIX/share/icons/hicolor/scalable/apps/atmosify{,-player}.svg
 # Settings, models, caches and renders are never touched (~/.config/atmosify, ~/.local/share/atmosify,
 # ~/.cache/atmosify, ~/Music/atmosify).
@@ -24,7 +25,7 @@ BIN="$PREFIX/bin"
 APPS="$PREFIX/share/applications"
 ICONS="$PREFIX/share/icons/hicolor/scalable/apps"
 TARGET="${CARGO_TARGET_DIR:-$ROOT/target}/release"
-BINS=(atmosify-gui atmosify-player atmosify)
+BINS=(atmosify-gui atmosify-player atmosify-store atmosify)
 MARK="# Installed by Atmosify's tools/install.sh"
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
@@ -42,7 +43,7 @@ uninstall() {
     for b in "${BINS[@]}"; do
         if [[ -e "$BIN/$b" ]] && grep -qF "$MARK" "$BIN/$b" 2>/dev/null; then rm -f "$BIN/$b"; fi
     done
-    rm -f "$APPS/atmosify.desktop" "$APPS/atmosify-player.desktop" "$ICONS/atmosify.svg" "$ICONS/atmosify-player.svg"
+    rm -f "$APPS/atmosify.desktop" "$APPS/atmosify-player.desktop" "$APPS/atmosify-store.desktop" "$ICONS/atmosify.svg" "$ICONS/atmosify-player.svg"
     refresh_menus
     say "Done (settings, models, caches and renders are kept)"
 }
@@ -61,7 +62,7 @@ esac
 if (( build )); then
     command -v cargo >/dev/null || die "cargo not found: install Rust (https://rustup.rs)"
     say "Building release binaries (cargo build --release)"
-    (cd "$ROOT" && cargo build --release -p atmosify-gui -p atmosify-cli)
+    (cd "$ROOT" && cargo build --release -p atmosify-gui -p atmosify-cli -p atmosify-store)
 fi
 for b in "${BINS[@]}"; do
     [[ -x "$TARGET/$b" ]] || die "$TARGET/$b is missing: build first (run without --no-build)"
@@ -146,6 +147,19 @@ Terminal=false
 Categories=AudioVideo;Audio;Player;
 StartupWMClass=atmosify-player
 Keywords=Atmos;surround;player;AVR;
+EOF
+cat > "$APPS/atmosify-store.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Atmosify Store
+GenericName=Lossless music store
+Comment=Find songs across stores, buy the lossless download, and get it atmosified into the Player
+Exec="$BIN/atmosify-store"
+Icon=atmosify
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=atmosify-store
+Keywords=Atmos;buy;store;FLAC;Bandcamp;Beatport;
 EOF
 refresh_menus
 

@@ -65,6 +65,13 @@ pub fn top_bar(ui: &mut Ui, app: &mut App) {
             {
                 app.open_player();
             }
+            if ui
+                .button(RichText::new("🛒 Store").strong())
+                .on_hover_text("Find songs across stores, buy the lossless download, and get it atmosified and into the Player")
+                .clicked()
+            {
+                app.open_store();
+            }
         });
     });
 }

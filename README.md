@@ -104,6 +104,34 @@ if its window is minimised).
 
 Player keys: `Space` play/pause · `Enter` play the selected song · `↑` `↓` select · `←` `→` ±10 s.
 
+### Buy a song: the Atmosify Store (docs/shop-design.md)
+
+```sh
+atmosify-store [--search "bad computer riddle"]    # (or 🛒 Store in the GUI, or the menu)
+```
+
+1. **Search** on the left. Each song lists every store's lossless offer: **Bandcamp** with its real
+   price (FLAC, WAV, AIFF, ALAC), **Beatport**, **Qobuz** and **Traxsource** as links, and
+   **SoundScout** for Monstercat songs (a subscription). A Beatport price you have seen on its page
+   shows up in later searches too (*seen*). ★ *best* marks the cheapest definite lossless price.
+   ▶ on the cover plays a preview.
+2. **Buy** (or **Open**) shows the store's own page on the right, in the Store's browser. Sign in
+   once per store (it remembers you), pay on the store's page (Atmosify never sees it; the address
+   bar shows where you are) and download the **lossless** file.
+3. The download comes straight back: filed under `~/Music/<Artist>/<Album>/` (WAV/AIFF packed to
+   FLAC, checked bit-exact; the purchase names an untagged file), then atmosified with the recipe at
+   the top (**Atmosify as** Max Faithful / Balanced / Max Wow, **Make** Dolby Atmos (AWS) /
+   5.1.2-RH / Both) into `~/Music/atmosify`. **Activity** shows each stage; **▶ Play** opens the
+   Player, where it is *NEW*. Songs already in your library get **✦ Atmosify** instead of Buy.
+
+Closing the Store mid-render keeps it going in the background until the queue is done. Real Atmos
+renders stop at `aws_monthly_cap_usd` (default $5/month) and wait for *Render anyway*.
+
+The same pipeline works without the Store: `atmosify inbox watch` (or `atmosify inbox service
+--install`, a systemd user unit) files and atmosifies lossless downloads that land in `~/Downloads`
+from any store and any browser; `atmosify import FILE|ZIP…` does it by hand; `atmosify search …`
+is the Store's search in a terminal. Settings: `~/.config/atmosify/shop.toml`.
+
 ### Everything else
 
 ```sh
@@ -195,6 +223,8 @@ Hatched = the analysis is unsure. *Import… / Export… / Reset* sit above the 
 | `crates/engine` | **structure analysis** (`analysis/`: features, rhythm, structure, events, import), the **Director** and motion (`director`), **real Atmos** (`atmos`: AWS MediaConvert via the AWS CLI) and IEC 61937 **bitstream** playback, ffprobe/ffmpeg ingest + rubato resampling + decode cache, source QA, configurable sum-preserving splitter (PAE, pan slices, HPSS pads, bands), the render **library** (sidecar-indexed, for the Player), the HDMI **handoff** between apps, **neural separation** (`separate/`: model registry, HTDemucs via ONNX Runtime, CUDA/CPU, stem cache), **stems** (Wiener consistency, residual, per-stem splits, activity, crash events), allocentric panner, placement engine (DSP-only + stems, element accents, overrides) + Classic Matrix, chunk-parallel renderer, remaster/master, ALSA hw playback with chmap set/readback, HDMI/ELD detection, export (FLAC/WAV + sidecar), QC, testgen, knob journal + snapshots |
 | `crates/cli` | `atmosify` |
 | `crates/gui` | `atmosify-gui` (Simple + Advanced modes) and `atmosify-player` (egui/eframe 0.38, wgpu, Wayland) |
+| `crates/shop` | Store search (iTunes metadata, Bandcamp prices, store links, prices seen on pages), Wants, the Downloads inbox (polling, safe unzip, lossless gate, WAV → FLAC bit-exact, tags), the source library, the render queue (Simple mode's recipe, monthly AWS cap) |
+| `crates/store` | `atmosify-store`: tao + wry (WebKitGTK) window; Atmosify's page on the left (`atmosify://`), the stores' own pages on the right in a persistent profile, downloads caught and handed to the shop |
 | `presets/` | `anchors.toml` (Max Faithful / Balanced / Max Wow), `catalog.toml` (the strategy list), `accents.toml` (accent rules), `director.toml` (per-section deltas, motion, attacks) — embedded at build time; user presets go in `~/.config/atmosify/presets/` |
 | `rooms/` | `living-room-v6a.toml` (RP II positions, height HPF, live = 5.1.2-RH on the S90H/V6A link) |
 | `models/` | `manifest.toml`: separation models, upstream weights + sha256 (no weights in the repo) |
@@ -203,7 +233,9 @@ Hatched = the analysis is unsure. *Import… / Export… / Reset* sit above the 
 
 Data: `~/.cache/atmosify/<blake3>/` (decoded audio, `stems/<model>-<fingerprint>-s<shifts>-o<overlap>/`),
 `~/.local/share/atmosify/{models/, cuda/, export-venv/, journal.jsonl, snapshots/}`,
-`~/.config/atmosify/{atmos.toml, presets/}`.
+`~/.config/atmosify/{atmos.toml, shop.toml, presets/}`, the shop's state in
+`~/.local/share/atmosify/shop/` (library, wants, queue, prices, AWS ledger, `incoming/`) and the
+Store browser's profile (cookies, so stores remember you) in `~/.local/share/atmosify/store-web/`.
 
 ## Status: Simple mode + Atmosify Player, v0.13
 

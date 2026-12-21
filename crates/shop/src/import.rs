@@ -10,6 +10,7 @@ use crate::config::{Home, InboxAction, ShopConfig};
 use crate::library::{self, Entry, Index};
 use crate::store;
 use crate::tags::{self, Tags};
+use crate::wants::{self, Want};
 use crate::{pack, unzip};
 
 /// Lossless containers (and ZIPs of them) the inbox files.
@@ -24,10 +25,10 @@ pub fn ext_of(p: &Path) -> String {
 
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    /// Filed into the library (`packed`: WAV/AIFF became FLAC).
-    Filed { entry: Box<Entry>, packed: bool },
-    /// The same bytes are already in the library.
-    Duplicate { name: String, existing: PathBuf },
+    /// Filed into the library (`packed`: WAV/AIFF became FLAC); `want`: the purchase it answers.
+    Filed { entry: Box<Entry>, packed: bool, want: Option<Box<Want>> },
+    /// The same bytes are already in the library (`hash`); `want` as for `Filed`.
+    Duplicate { name: String, existing: PathBuf, hash: String, want: Option<Box<Want>> },
     /// Not usable: lossy, not audio, multichannel. The download is left where it is.
     Rejected { name: String, reason: String },
     /// Usable but not wanted here (too short). Left where it is.
@@ -53,17 +54,18 @@ impl Outcome {
                 entry.format,
                 crate::config::tilde(&entry.path)
             ),
-            Outcome::Duplicate { name, existing } => format!("{name}: already filed as {}", crate::config::tilde(existing)),
+            Outcome::Duplicate { name, existing, .. } => format!("{name}: already filed as {}", crate::config::tilde(existing)),
             Outcome::Rejected { name, reason } | Outcome::Skipped { name, reason } => format!("{name}: {reason}"),
         }
     }
 }
 
-/// Import a download (a file or a ZIP). `action` says what happens to it once filed.
-pub fn import_path(home: &Home, cfg: &ShopConfig, src: &Path, action: InboxAction) -> Result<Vec<Outcome>> {
+/// Import a download (a file or a ZIP). `action` says what happens to it once filed. `hint`:
+/// the Want it was bought for (the Store window knows); otherwise Wants are matched by song.
+pub fn import_path(home: &Home, cfg: &ShopConfig, src: &Path, action: InboxAction, hint: Option<u64>) -> Result<Vec<Outcome>> {
     let name = file_name(src);
     if ext_of(src) != "zip" {
-        return Ok(vec![import_file(home, cfg, src, action, None, &name)?]);
+        return Ok(vec![import_file(home, cfg, src, action, None, &name, hint, true)?]);
     }
     let staging = home.staging().join(&blake3::hash(src.as_os_str().as_encoded_bytes()).to_hex()[..16]);
     let _ = std::fs::remove_dir_all(&staging);
@@ -78,7 +80,8 @@ pub fn import_path(home: &Home, cfg: &ShopConfig, src: &Path, action: InboxActio
         let mut outs = vec![];
         for f in &x.audio {
             // From staging the file is always moved: the ZIP itself is the download.
-            outs.push(import_file(home, cfg, f, InboxAction::Move, x.cover(), &format!("{name} › {}", file_name(f)))?);
+            // A Want for one track of an album ZIP claims only the file that matches it.
+            outs.push(import_file(home, cfg, f, InboxAction::Move, x.cover(), &format!("{name} › {}", file_name(f)), hint, false)?);
         }
         Ok(outs)
     })();
@@ -91,7 +94,8 @@ pub fn import_path(home: &Home, cfg: &ShopConfig, src: &Path, action: InboxActio
     Ok(outs)
 }
 
-fn import_file(home: &Home, cfg: &ShopConfig, src: &Path, action: InboxAction, cover: Option<&Path>, origin: &str) -> Result<Outcome> {
+#[allow(clippy::too_many_arguments)]
+fn import_file(home: &Home, cfg: &ShopConfig, src: &Path, action: InboxAction, cover: Option<&Path>, origin: &str, hint: Option<u64>, trust_hint: bool) -> Result<Outcome> {
     let name = file_name(src);
     let probe = match ingest::probe(src) {
         Ok(p) => p,
@@ -106,13 +110,28 @@ fn import_file(home: &Home, cfg: &ShopConfig, src: &Path, action: InboxAction, c
     if probe.duration_s < cfg.min_duration_s {
         return Ok(Outcome::Skipped { name, reason: format!("{:.0} s is shorter than min_duration_s ({:.0} s)", probe.duration_s, cfg.min_duration_s) });
     }
+    // Tags: the file's own, else the file name. The Want it was bought for (`hint`, from the Store
+    // window) names it only when the file has no title of its own (a bare WAV); otherwise the
+    // tags must agree with a Want, so a second song bought on the same page isn't mislabelled.
+    let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let file_tags = tags::read(src).unwrap_or_default();
+    let name_tags = tags::from_filename(&stem);
+    let untitled = file_tags.title.is_none();
+    let mut t: Tags = file_tags.clone().or(&name_tags);
+    t.title = t.title.map(|x| tags::clean_title(&x));
+    let all = wants::load(home)?;
+    let want = wants::find(&all, hint, trust_hint && untitled, &t, Some(probe.duration_s));
+    if let Some(w) = &want {
+        t = if trust_hint && untitled && hint == Some(w.id) { file_tags.or(&w.tags()).or(&name_tags) } else { t.or(&w.tags()) };
+        t.title = t.title.map(|x| tags::clean_title(&x));
+    }
     let hash = ingest::hash_file(src)?;
     if let Some(e) = Index::load(home)?.find(&hash) {
-        return Ok(Outcome::Duplicate { name, existing: e.path.clone() });
+        if let Some(w) = &want {
+            wants::mark_matched(home, w.id, &e.hash)?;
+        }
+        return Ok(Outcome::Duplicate { name, existing: e.path.clone(), hash: e.hash.clone(), want: want.map(Box::new) });
     }
-    let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let mut t: Tags = tags::read(src).unwrap_or_default().or(&tags::from_filename(&stem));
-    t.title = t.title.map(|x| tags::clean_title(&x));
     let packed = cfg.pack_wav && pack::can_pack(&probe.codec);
     let ext = if packed { "flac".to_string() } else { ext_of(src) };
     let dest = unzip::unique(&library::dest_path(&cfg.library_dir, &t, &stem, &ext));
@@ -153,7 +172,10 @@ fn import_file(home: &Home, cfg: &ShopConfig, src: &Path, action: InboxAction, c
         added: store::now(),
     };
     library::add(home, entry.clone())?;
-    Ok(Outcome::Filed { entry: Box::new(entry), packed })
+    if let Some(w) = &want {
+        wants::mark_matched(home, w.id, &entry.hash)?;
+    }
+    Ok(Outcome::Filed { entry: Box::new(entry), packed, want: want.map(Box::new) })
 }
 
 /// Rename, or copy + delete across filesystems.

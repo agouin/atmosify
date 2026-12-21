@@ -426,6 +426,24 @@ impl App {
         }
     }
 
+    /// Open the Atmosify Store (search, buy, atmosify; docs/shop-design.md), next to this binary.
+    pub fn open_store(&mut self) {
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name("atmosify-store"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("atmosify-store"));
+        match std::process::Command::new(&exe).spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.toast("Store opened: what you buy there is atmosified and lands in the Player");
+            }
+            Err(e) => self.error(format!("Opening the Store ({}): {e}", exe.display())),
+        }
+    }
+
     /// Show the render folder in the file manager.
     pub fn show_folder(&mut self, dir: &Path) {
         if let Err(e) = std::process::Command::new("xdg-open").arg(dir).spawn() {

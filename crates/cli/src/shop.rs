@@ -72,7 +72,7 @@ fn log() -> Log {
                 Outcome::Skipped { .. } => "  skipped",
             };
             let text = match o {
-                Outcome::Duplicate { name, existing } => format!("{name} = {}", tilde(existing)),
+                Outcome::Duplicate { name, existing, .. } => format!("{name} = {}", tilde(existing)),
                 o => o.describe(),
             };
             eprintln!("{mark}: {text}");
@@ -115,6 +115,46 @@ pub fn inbox(cmd: InboxCmd, room: &Option<PathBuf>, sep_device: &Option<String>)
         InboxCmd::Render => shop.drain(stop_flag()?, log()),
         InboxCmd::Service { .. } => unreachable!(),
     }
+}
+
+/// `atmosify search`: the Store's search, in the terminal.
+pub fn search(query: &str, json: bool) -> Result<()> {
+    let shop = Shop::open()?;
+    let r = atmosify_shop::search::search(&shop.home, &shop.cfg, query)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    for n in &r.notes {
+        eprintln!("note: {n}");
+    }
+    for (i, s) in r.songs.iter().enumerate() {
+        let len = s.duration_s.map(|d| format!(" · {}", atmosify_engine::ingest::fmt_time(d))).unwrap_or_default();
+        let extra = [s.album.clone(), s.year.clone(), s.label.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        println!("{:>2}. {} — {}{len}{}", i + 1, s.artist, s.title, if extra.is_empty() { String::new() } else { format!("  ({extra})") });
+        if let Some(o) = &s.owned {
+            println!("      ✓ in your library: {}", tilde(&o.path));
+        }
+        for r in &s.renders {
+            println!("      ✓ atmosified: {}", r.label);
+        }
+        for o in &s.offers {
+            let price = match (o.price, &o.currency) {
+                (Some(p), Some(c)) => format!("{p:.2} {c}{}", o.per.map(|x| format!(" / {x}")).unwrap_or_default()),
+                _ if o.kind == "subscription" => "subscription".into(),
+                _ => "price on page".into(),
+            };
+            println!(
+                "      {} {:<11} {:<22} {:<24} {}",
+                if o.best { "★" } else { " " },
+                o.name,
+                price,
+                o.formats,
+                o.note.clone().unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn import(files: Vec<PathBuf>, copy: bool, no_render: bool, room: &Option<PathBuf>, sep_device: &Option<String>) -> Result<()> {
