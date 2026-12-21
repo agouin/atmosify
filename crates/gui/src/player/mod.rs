@@ -156,6 +156,8 @@ pub(crate) struct PlayerApp {
     pub(crate) embedded: bool,
     /// A render to play as soon as the scanner lists it (the Store's ▶ Play on a fresh render).
     pending_play: Option<PathBuf>,
+    /// Scroll this song into view (a new arrival, or the one that started playing).
+    scroll_to: Option<String>,
     room: RoomProfile,
     pcms: Vec<HdmiPcm>,
     receiver: Option<HdmiPcm>,
@@ -237,6 +239,7 @@ impl PlayerApp {
             settings,
             embedded: false,
             pending_play: None,
+            scroll_to: None,
             pcms: hdmi::list(),
             receiver,
             casts: vec![],
@@ -404,6 +407,7 @@ impl PlayerApp {
         self.stop_current();
         self.last_heard = heard.or(self.last_heard);
         self.selected = Some(key.to_string());
+        self.scroll_to = Some(key.to_string());
         self.new_keys.remove(key);
         self.now = Some(Now {
             key: key.to_string(),
@@ -590,6 +594,7 @@ impl PlayerApp {
             let idle = self.now.as_ref().is_none_or(|n| !n.playing());
             if idle {
                 self.selected = Some(key.clone());
+                self.scroll_to = Some(key.clone());
             }
         }
     }
@@ -885,7 +890,8 @@ impl PlayerApp {
             return;
         }
         let songs = self.songs.clone();
-        egui::ScrollArea::vertical().id_salt("songs").auto_shrink([false, false]).show(ui, |ui| {
+        // Oldest first, newest at the bottom (the play order): stay at the bottom as songs arrive.
+        egui::ScrollArea::vertical().id_salt("songs").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (i, s) in songs.iter().enumerate() {
                 self.song_row(ui, s, i);
@@ -900,6 +906,10 @@ impl PlayerApp {
         let playing_here = self.now.as_ref().filter(|n| n.key == s.key);
         let selected = self.selected.as_deref() == Some(s.key.as_str());
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
+        if self.scroll_to.as_deref() == Some(s.key.as_str()) {
+            resp.scroll_to_me(Some(Align::Center));
+            self.scroll_to = None;
+        }
         let bg = if playing_here.is_some() {
             theme::ACCENT_DIM.gamma_multiply(0.7)
         } else if selected {
