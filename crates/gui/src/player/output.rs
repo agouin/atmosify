@@ -4,6 +4,8 @@
 //!   a standard 7.1 file), exclusive and bit-perfect apart from the optional level match.
 //! - Anything on the system default device (PipeWire): decoded and downmixed to stereo by
 //!   ffmpeg (an Atmos file plays its 5.1 bed).
+//! - A Google Cast device: the file as it is, fetched by the device from the Player's media
+//!   server. An Atmos .mp4 stays DD+JOC for the TV, or the AVR behind it, to decode.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use atmosify_core::{Layout, RoomProfile};
 use atmosify_engine::library::{DOLBY_REFERENCE_LUFS, Render};
 use atmosify_engine::playback::{self, OutputDevice, PlayBuf, Player};
+use atmosify_engine::cast::{self, Destination};
 use atmosify_engine::{bitstream, handoff, hdmi, ingest};
 use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
@@ -27,11 +30,27 @@ pub enum Device {
     Hdmi(String),
     /// The desktop's default device (PipeWire): a stereo downmix.
     System,
+    /// A Google Cast device, by its Cast id (the name is for display until it's found again).
+    Cast { id: String, name: String },
 }
 
 impl Device {
+    /// The PC's own HDMI output (bitstream or multichannel PCM).
     pub fn is_hdmi(&self) -> bool {
+        matches!(self, Device::Auto | Device::Hdmi(_))
+    }
+
+    pub fn is_cast(&self) -> bool {
+        matches!(self, Device::Cast { .. })
+    }
+
+    /// Takes immersive versions as they are (HDMI, Cast): Atmos is the preferred version.
+    pub fn immersive(&self) -> bool {
         !matches!(self, Device::System)
+    }
+
+    pub fn cast(d: &Destination) -> Device {
+        Device::Cast { id: d.id.clone(), name: d.name.clone() }
     }
 
     /// The ALSA setting the engine resolves (`auto` or `hw:C,D`).
@@ -40,10 +59,11 @@ impl Device {
             Device::Auto => "auto",
             Device::Hdmi(hw) => hw,
             Device::System => "default",
+            Device::Cast { .. } => "cast",
         }
     }
 
-    pub fn label(&self, pcms: &[hdmi::HdmiPcm], receiver: Option<&hdmi::HdmiPcm>) -> String {
+    pub fn label(&self, pcms: &[hdmi::HdmiPcm], receiver: Option<&hdmi::HdmiPcm>, casts: &[Destination]) -> String {
         match self {
             Device::Auto => match receiver {
                 Some(r) => format!("AVR (auto) · {} on {}", r.monitor().unwrap_or("HDMI"), r.hw()),
@@ -54,6 +74,10 @@ impl Device {
                 None => format!("{hw} (not found)"),
             },
             Device::System => "System default (stereo)".into(),
+            Device::Cast { id, name } => match casts.iter().find(|d| &d.id == id) {
+                Some(d) => format!("📡 {} · Google Cast · {}", d.name, d.model),
+                None => format!("📡 {name} · Google Cast"),
+            },
         }
     }
 }
@@ -73,6 +97,12 @@ pub fn bitstreams(r: &Render, dev: &Device) -> bool {
     r.is_dolby() && dev.is_hdmi()
 }
 
+/// Whether a Dolby decoder plays `r` on `dev` (at its dialnorm): the AVR for a bitstream; the TV,
+/// or the AVR behind it, for a cast Dolby file.
+pub fn dialnormed(r: &Render, dev: &Device) -> bool {
+    r.is_dolby() && dev.immersive()
+}
+
 /// Messages from the output threads. `run` identifies the start they belong to.
 pub enum Msg {
     PcmOpened { run: u64, result: Result<PcmOpen, String> },
@@ -80,6 +110,10 @@ pub enum Msg {
     /// `stopped`: by the Player (pause, seek, next) or, with `evicted`, by another app's request.
     BsEnded { run: u64, result: Result<(), String>, stopped: bool, evicted: bool },
     Scanned(Vec<atmosify_engine::library::Song>),
+    /// From a cast session.
+    Cast { run: u64, ev: cast::Event },
+    /// Cast devices found (or why the search failed).
+    CastFound(Result<Vec<Destination>, String>),
 }
 
 pub struct PcmOpen {
@@ -110,6 +144,9 @@ fn layout_of(r: &Render, channels: u32, room: &RoomProfile) -> Option<Layout> {
 
 /// Decode `r` for `dev` (blocking, ~1 s for an 8-ch FLAC song).
 pub fn decode(r: &Render, dev: &Device, room: &RoomProfile) -> Result<Decoded> {
+    if dev.is_cast() {
+        bail!("internal: a cast file is sent as it is, not decoded");
+    }
     let probe = ingest::probe(&r.media)?;
     if !dev.is_hdmi() {
         let (x, rate) = ingest::decode_interleaved(&r.media, 2, None, None)?;
@@ -224,4 +261,43 @@ pub fn start_bitstream(
         ctx.request_repaint();
     });
     (bs, h)
+}
+
+/// Look for Cast devices in the background. Sends [`Msg::CastFound`].
+pub fn discover_casts(tx: Sender<Msg>, ctx: eframe::egui::Context) {
+    std::thread::spawn(move || {
+        let r = cast::discover(std::time::Duration::from_secs(6)).map_err(|e| format!("{e:#}"));
+        let _ = tx.send(Msg::CastFound(r));
+        ctx.request_repaint();
+    });
+}
+
+/// What a cast sends, for the status line: the file's stream, untouched.
+pub fn cast_what(r: &Render) -> String {
+    match &r.probe {
+        Some(p) if r.is_atmos() => format!("{} as is", p.profile.clone().unwrap_or_else(|| "Dolby Atmos".into())),
+        Some(p) if r.is_dolby() => format!("{} as is", p.codec.to_uppercase()),
+        Some(p) => format!("{}-ch {} as is", p.channels, p.codec.to_uppercase()),
+        None => "the file as is".into(),
+    }
+}
+
+/// Where a [`Device::Cast`] is: the device as discovered, else looked up by its id.
+pub fn cast_lookup(dev: &Device, casts: &[Destination]) -> cast::Lookup {
+    match dev {
+        Device::Cast { id, name } => match casts.iter().find(|d| &d.id == id) {
+            Some(d) => cast::Lookup::Known(d.clone()),
+            None => cast::Lookup::Find { id: id.clone(), name: name.clone() },
+        },
+        _ => cast::Lookup::Find { id: String::new(), name: String::new() },
+    }
+}
+
+/// Cast `r` from `start_s`. Sends [`Msg::Cast`].
+pub fn start_cast(run: u64, r: &Render, title: &str, lookup: cast::Lookup, start_s: f64, tx: Sender<Msg>, ctx: eframe::egui::Context) -> cast::Session {
+    let media = cast::Media { path: r.media.clone(), title: title.to_string(), subtitle: r.label() };
+    cast::Session::start(lookup, media, start_s, move |ev| {
+        let _ = tx.send(Msg::Cast { run, ev });
+        ctx.request_repaint();
+    })
 }

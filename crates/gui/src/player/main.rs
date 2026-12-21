@@ -1,7 +1,8 @@
 //! `atmosify-player`: plays the Atmosify renders in a folder (DESIGN §14.4). It watches the
 //! folder and lists each finished render as soon as its sidecar lands, grouped by song: real
-//! Atmos `.mp4`s are bitstreamed to the AVR, PCM renders go out as multichannel HDMI, and the
-//! system default device gets a stereo downmix. Pair it with `atmosify-gui` pointed at the same
+//! Atmos `.mp4`s are bitstreamed to the AVR, PCM renders go out as multichannel HDMI, the
+//! system default device gets a stereo downmix, and a Google Cast device gets the file as it is
+//! (an Atmos .mp4 stays Atmos for the TV or its AVR). Pair it with `atmosify-gui` pointed at the same
 //! folder: Atmosify a song there, and it appears here ready to play.
 //!
 //! Usage: `atmosify-player [folder]` (default: the last folder, else `~/Music/atmosify`)
@@ -17,6 +18,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use atmosify_core::RoomProfile;
+use atmosify_engine::cast::{self, Destination};
 use atmosify_engine::hdmi::{self, HdmiPcm};
 use atmosify_engine::ingest::fmt_time;
 use atmosify_engine::library::{Render, Scanner, Song};
@@ -82,7 +84,10 @@ enum State {
     /// Paused with the device let go (another app took it); resumes from the decoded audio.
     PcmReleased(Decoded),
     Bitstream { bs: BsRun },
-    /// A bitstream paused (the AVR gets nothing; resuming restarts at `pos_s`).
+    /// Casting (connecting, buffering, playing or paused on the device).
+    Cast { cs: cast::Session },
+    /// A bitstream paused (the AVR gets nothing; resuming restarts at `pos_s`), or a cast that
+    /// was stopped on the device (resuming casts again from `pos_s`).
     Paused,
     Ended,
     Failed(String),
@@ -109,10 +114,16 @@ impl Now {
         output::bitstreams(&self.render, &self.device)
     }
 
+    /// Played by a Dolby decoder at its dialnorm (bitstreamed, or a cast Dolby file).
+    fn dialnormed(&self) -> bool {
+        output::dialnormed(&self.render, &self.device)
+    }
+
     fn playing(&self) -> bool {
         match &self.state {
             State::Pcm { player, .. } => player.is_playing(),
             State::Bitstream { .. } | State::Opening => true,
+            State::Cast { cs } => !matches!(cs.phase(), cast::Phase::Paused | cast::Phase::Done),
             _ => false,
         }
     }
@@ -121,9 +132,16 @@ impl Now {
         match &self.state {
             State::Pcm { player, decoded, .. } => player.position() as f64 / decoded.buf.rate as f64,
             State::Bitstream { bs, .. } => bs.position_s(),
+            State::Cast { cs } => cs.position_s(),
             _ => self.pos_s,
         }
     }
+}
+
+enum CastSearch {
+    Searching,
+    Done,
+    Failed(String),
 }
 
 struct Toast {
@@ -137,6 +155,11 @@ struct PlayerApp {
     room: RoomProfile,
     pcms: Vec<HdmiPcm>,
     receiver: Option<HdmiPcm>,
+    /// Cast devices found on the network.
+    casts: Vec<Destination>,
+    cast_search: CastSearch,
+    /// The cast device's volume (0–1) and mute, while casting.
+    cast_volume: Option<(f32, bool)>,
     songs: Vec<Song>,
     scanned: bool,
     /// Sidecar → finish time, for spotting new renders.
@@ -205,10 +228,14 @@ impl PlayerApp {
         let folder = settings.folder.clone().unwrap_or_else(default_folder);
         let scan_tx = spawn_scanner(folder, tx.clone(), cc.egui_ctx.clone());
         let receiver = hdmi::find_receiver(room.live.monitor_name.as_deref());
+        output::discover_casts(tx.clone(), cc.egui_ctx.clone());
         PlayerApp {
             settings,
             pcms: hdmi::list(),
             receiver,
+            casts: vec![],
+            cast_search: CastSearch::Searching,
+            cast_volume: None,
             room,
             songs: vec![],
             scanned: false,
@@ -254,6 +281,10 @@ impl PlayerApp {
     fn rescan_devices(&mut self) {
         self.pcms = hdmi::list();
         self.receiver = hdmi::find_receiver(self.room.live.monitor_name.as_deref());
+        if !matches!(self.cast_search, CastSearch::Searching) {
+            self.cast_search = CastSearch::Searching;
+            output::discover_casts(self.tx.clone(), self.ctx.clone());
+        }
     }
 
     fn song(&self, key: &str) -> Option<&Song> {
@@ -267,10 +298,12 @@ impl PlayerApp {
             match n.state {
                 State::Bitstream { bs } => output::stop(&bs),
                 State::Pcm { player, .. } => drop(player),
+                State::Cast { cs } => cs.stop(),
                 _ => {}
             }
         }
         self.meters.clear();
+        self.cast_volume = None;
     }
 
     /// Play `song`'s render `idx` from `start_s`. `force` skips the loud-jump guard.
@@ -283,14 +316,22 @@ impl PlayerApp {
             self.toast(format!("{}: {} channels can't go over HDMI PCM (8 max)", r.label(), r.channels()), true);
             return;
         }
-        let gain_db = if self.settings.match_level { output::match_gain_db(&r, bitstreamed) } else { 0.0 };
-        let heard = r.heard_lufs(bitstreamed).map(|l| l + gain_db);
+        // A cast file plays as it is: no level match there.
+        let gain_db = if self.settings.match_level && !dev.is_cast() { output::match_gain_db(&r, bitstreamed) } else { 0.0 };
+        let heard = r.heard_lufs(output::dialnormed(&r, &dev)).map(|l| l + gain_db);
         if !force
             && let (Some(h), Some(last)) = (heard, self.last_heard)
             && h - last > 10.0
         {
             self.confirm_loud = Some((key.to_string(), idx, h - last));
             return;
+        }
+        // The next song on the same cast device: its LOAD replaces this one (closing the
+        // receiver app first would race the new session's launch).
+        if let Some(Now { state: State::Cast { cs }, device, .. }) = &self.now
+            && *device == dev
+        {
+            cs.detach();
         }
         self.stop_current();
         self.last_heard = heard.or(self.last_heard);
@@ -322,7 +363,13 @@ impl PlayerApp {
         let Some(n) = self.now.as_mut() else { return };
         n.run = run;
         n.note = None;
-        if n.bitstreamed() {
+        if n.device.is_cast() {
+            self.bs_prev = prev;
+            let lookup = output::cast_lookup(&n.device, &self.casts);
+            n.describe = format!("{} · connecting…", output::cast_what(&n.render));
+            let cs = output::start_cast(run, &n.render, &n.title, lookup, n.pos_s, tx, ctx);
+            n.state = State::Cast { cs };
+        } else if n.bitstreamed() {
             let (bs, h) = output::start_bitstream(run, n.render.media.clone(), n.device.clone(), &room, n.pos_s, prev, tx, ctx);
             self.bs_prev = Some(h);
             n.state = State::Bitstream { bs };
@@ -336,7 +383,7 @@ impl PlayerApp {
     fn play_selected_or_first(&mut self) {
         let key = self.selected.clone().or_else(|| self.songs.first().map(|s| s.key.clone()));
         if let Some(k) = key
-            && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.is_hdmi()))
+            && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.immersive()))
         {
             self.play(&k, i, 0.0, false);
         }
@@ -363,6 +410,14 @@ impl PlayerApp {
                 n.run = 0;
                 n.state = State::Paused;
             }
+            State::Cast { cs } => {
+                if cs.phase() == cast::Phase::Paused {
+                    cs.play();
+                } else {
+                    cs.pause();
+                }
+                n.state = State::Cast { cs };
+            }
             State::Paused => self.start_output(None),
             State::Opening => n.state = State::Opening,
             State::Ended | State::Failed(_) => {
@@ -380,6 +435,7 @@ impl PlayerApp {
         let t = t.clamp(0.0, n.duration_s.max(0.0));
         match &n.state {
             State::Pcm { player, decoded, .. } => player.seek((t * decoded.buf.rate as f64) as u64),
+            State::Cast { cs } => cs.seek(t),
             State::Bitstream { bs } => {
                 output::stop(bs);
                 n.pos_s = t;
@@ -402,7 +458,7 @@ impl PlayerApp {
         }
         let s = &self.songs[j as usize];
         let key = s.key.clone();
-        if let Some(idx) = s.preferred(self.settings.device.is_hdmi()) {
+        if let Some(idx) = s.preferred(self.settings.device.immersive()) {
             self.play(&key, idx, 0.0, true);
         }
     }
@@ -425,11 +481,11 @@ impl PlayerApp {
     fn set_match_level(&mut self, on: bool) {
         self.settings.match_level = on;
         if let Some(n) = self.now.as_mut() {
-            n.gain_db = if on { output::match_gain_db(&n.render, n.bitstreamed()) } else { 0.0 };
+            n.gain_db = if on && !n.device.is_cast() { output::match_gain_db(&n.render, n.bitstreamed()) } else { 0.0 };
             if let State::Pcm { player, .. } = &n.state {
                 player.set_gain_db(n.gain_db);
             }
-            self.last_heard = n.render.heard_lufs(n.bitstreamed()).map(|l| l + n.gain_db);
+            self.last_heard = n.render.heard_lufs(n.dialnormed()).map(|l| l + n.gain_db);
         }
     }
 
@@ -467,10 +523,62 @@ impl PlayerApp {
         }
     }
 
+    fn on_cast(&mut self, run: u64, ev: cast::Event) {
+        let Some(n) = self.now.as_mut().filter(|n| n.run == run) else { return };
+        match ev {
+            cast::Event::Started { describe, duration_s } => {
+                n.describe = format!("{} · {describe}", output::cast_what(&n.render));
+                if let Some(d) = duration_s {
+                    n.duration_s = d;
+                }
+            }
+            cast::Event::Volume { level, muted } => self.cast_volume = Some((level, muted)),
+            cast::Event::Ended(end) => {
+                if let State::Cast { cs } = &n.state {
+                    n.pos_s = cs.position_s();
+                }
+                n.run = 0;
+                self.cast_volume = None;
+                match end {
+                    cast::End::Finished => {
+                        n.pos_s = n.duration_s;
+                        n.state = State::Ended;
+                        if self.settings.continue_play {
+                            self.skip(1);
+                        }
+                    }
+                    cast::End::Stopped => n.state = State::Paused,
+                    cast::End::Interrupted(why) => {
+                        n.note = Some(format!("Paused: {why}"));
+                        n.state = State::Paused;
+                    }
+                    cast::End::Failed(e) => {
+                        n.state = State::Failed(e.clone());
+                        self.toast(e, true);
+                    }
+                }
+            }
+        }
+    }
+
     fn poll(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Scanned(songs) => self.on_scanned(songs),
+                Msg::CastFound(r) => match r {
+                    Ok(found) => {
+                        // A remembered device keeps its id; show its current name.
+                        if let output::Device::Cast { id, name } = &mut self.settings.device
+                            && let Some(d) = found.iter().find(|d| &d.id == id)
+                        {
+                            name.clone_from(&d.name);
+                        }
+                        self.casts = found;
+                        self.cast_search = CastSearch::Done;
+                    }
+                    Err(e) => self.cast_search = CastSearch::Failed(e),
+                },
+                Msg::Cast { run, ev } => self.on_cast(run, ev),
                 Msg::PcmOpened { run, result } => {
                     let Some(n) = self.now.as_mut().filter(|n| n.run == run) else { continue };
                     match result {
@@ -591,7 +699,7 @@ impl PlayerApp {
         }
         if enter
             && let Some(k) = self.selected.clone()
-            && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.is_hdmi()))
+            && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.immersive()))
         {
             self.play(&k, i, 0.0, false);
         }
@@ -630,12 +738,12 @@ impl PlayerApp {
             ui.label(RichText::new(txt).small().color(theme::MUTED))
                 .on_hover_text("Renders appear here as soon as Atmosify finishes them (it writes the .atmosify.json sidecar last)");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("⟳").on_hover_text("Rescan HDMI devices").clicked() {
+                if ui.button("⟳").on_hover_text("Rescan HDMI devices and search the network for Cast devices").clicked() {
                     self.rescan_devices();
                 }
-                let cur = self.settings.device.label(&self.pcms, self.receiver.as_ref());
+                let cur = self.settings.device.label(&self.pcms, self.receiver.as_ref(), &self.casts);
                 let mut pick = None;
-                egui::ComboBox::from_id_salt("device").selected_text(cur).width(280.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("device").selected_text(cur).width(300.0).show_ui(ui, |ui| {
                     let mut opts = vec![Device::Auto];
                     opts.extend(self.pcms.iter().filter(|p| p.eld.is_some()).map(|p| Device::Hdmi(p.hw())));
                     if let Device::Hdmi(hw) = &self.settings.device
@@ -645,10 +753,36 @@ impl PlayerApp {
                     }
                     opts.push(Device::System);
                     for d in opts {
-                        let l = d.label(&self.pcms, self.receiver.as_ref());
+                        let l = d.label(&self.pcms, self.receiver.as_ref(), &self.casts);
                         if ui.selectable_label(self.settings.device == d, l).clicked() {
                             pick = Some(d);
                         }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Cast (the file as it is: Atmos stays Atmos)").small().color(theme::MUTED));
+                    let mut casts: Vec<Device> = self.casts.iter().map(Device::cast).collect();
+                    if self.settings.device.is_cast() && !casts.contains(&self.settings.device) {
+                        casts.push(self.settings.device.clone());
+                    }
+                    for d in casts {
+                        let l = d.label(&self.pcms, self.receiver.as_ref(), &self.casts);
+                        let found = matches!(&d, Device::Cast { id, .. } if self.casts.iter().any(|c| &c.id == id));
+                        let l = if found { l } else { format!("{l} (not found)") };
+                        if ui.selectable_label(self.settings.device == d, l).clicked() {
+                            pick = Some(d);
+                        }
+                    }
+                    match &self.cast_search {
+                        CastSearch::Searching => {
+                            ui.label(RichText::new("searching the network…").small().color(theme::MUTED));
+                        }
+                        CastSearch::Failed(e) => {
+                            ui.label(RichText::new(format!("⚠ {e}")).small().color(theme::WARN));
+                        }
+                        CastSearch::Done if self.casts.is_empty() => {
+                            ui.label(RichText::new("no Cast devices found (⟳ searches again)").small().color(theme::MUTED));
+                        }
+                        CastSearch::Done => {}
                     }
                 });
                 if let Some(d) = pick {
@@ -687,7 +821,9 @@ impl PlayerApp {
     }
 
     fn song_row(&mut self, ui: &mut Ui, s: &Song, i: usize) {
-        let hdmi = self.settings.device.is_hdmi();
+        let dev = self.settings.device.clone();
+        let hdmi = dev.is_hdmi();
+        let immersive = dev.immersive();
         let playing_here = self.now.as_ref().filter(|n| n.key == s.key);
         let selected = self.selected.as_deref() == Some(s.key.as_str());
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
@@ -733,7 +869,7 @@ impl PlayerApp {
             ui.label(RichText::new(meta.join(" · ")).small().color(theme::MUTED));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let pref = s.preferred(hdmi);
+            let pref = s.preferred(immersive);
             for (j, r) in s.renders.iter().enumerate().rev() {
                 let now_this = playing_here.is_some_and(|n| n.render.sidecar == r.sidecar);
                 let color = if r.is_dolby() {
@@ -749,7 +885,7 @@ impl PlayerApp {
                     text = text.strong();
                 }
                 let b = egui::Button::new(text).fill(if now_this { color } else { Color32::from_gray(34) }).stroke(Stroke::new(1.0, color.gamma_multiply(0.6)));
-                let resp = ui.add_enabled(!too_many, b).on_hover_ui(|ui| render_details(ui, r, hdmi, Some(j) == pref));
+                let resp = ui.add_enabled(!too_many, b).on_hover_ui(|ui| render_details(ui, r, &dev, Some(j) == pref));
                 if resp.clicked() {
                     play_idx = Some(j);
                 }
@@ -758,7 +894,7 @@ impl PlayerApp {
         if let Some(j) = play_idx {
             self.play(&s.key, j, 0.0, false);
         } else if resp.double_clicked() {
-            if let Some(j) = s.preferred(hdmi) {
+            if let Some(j) = s.preferred(immersive) {
                 self.play(&s.key, j, 0.0, false);
             }
         } else if resp.clicked() {
@@ -768,7 +904,11 @@ impl PlayerApp {
 
     fn transport(&mut self, ui: &mut Ui) {
         let playing = self.now.as_ref().is_some_and(|n| n.playing());
-        let opening = self.now.as_ref().is_some_and(|n| matches!(n.state, State::Opening));
+        let opening = self.now.as_ref().is_some_and(|n| match &n.state {
+            State::Opening => true,
+            State::Cast { cs } => matches!(cs.phase(), cast::Phase::Starting | cast::Phase::Buffering),
+            _ => false,
+        });
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new(RichText::new("⏮").size(16.0)).min_size(vec2(34.0, 30.0))).on_hover_text("Previous song").clicked() {
                 let restart = self.now.as_ref().is_some_and(|n| n.position_s() > 3.0);
@@ -827,6 +967,12 @@ impl PlayerApp {
                     let state = match &n.state {
                         State::Opening if n.bitstreamed() => "starting the bitstream…".to_string(),
                         State::Opening => "loading…".to_string(),
+                        State::Cast { cs } => match cs.phase() {
+                            cast::Phase::Starting => "connecting…".into(),
+                            cast::Phase::Buffering => "buffering on the device…".into(),
+                            cast::Phase::Paused => "paused".into(),
+                            _ => String::new(),
+                        },
                         State::Failed(e) => format!("⚠ {e}"),
                         State::Ended => "ended".into(),
                         State::Paused | State::PcmReleased(_) => "paused".into(),
@@ -847,8 +993,10 @@ impl PlayerApp {
                     self.settings.continue_play = cont;
                 }
                 let mut ml = self.settings.match_level;
+                let casting = self.settings.device.is_cast();
                 if ui
-                    .checkbox(&mut ml, "Match levels")
+                    .add_enabled(!casting, egui::Checkbox::new(&mut ml, "Match levels"))
+                    .on_disabled_hover_text("Not on Cast: the device plays the file as it is (Atmos at its dialnorm, PCM at its own level)")
                     .on_hover_text(
                         "The AVR plays the Atmos files at their dialnorm, about −31 LUFS: much quieter than the PCM renders at the same volume. \
                          On, PCM is turned down to that level (attenuation only), so switching never jumps ~20 dB. Off: bit-perfect PCM.",
@@ -856,6 +1004,16 @@ impl PlayerApp {
                     .changed()
                 {
                     self.set_match_level(ml);
+                }
+                if let (Some((level, muted)), Some(Now { state: State::Cast { cs }, .. })) = (self.cast_volume, &self.now) {
+                    let mut pct = level * 100.0;
+                    let r = ui
+                        .add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(true).suffix(" %").integer())
+                        .on_hover_text("The Cast device's own volume (a TV passing audio to its AVR may ignore it)");
+                    if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                        cs.set_volume(pct / 100.0);
+                    }
+                    ui.label(if muted { "🔇" } else { "🔊" });
                 }
             });
         });
@@ -867,10 +1025,13 @@ impl PlayerApp {
             if n.bitstreamed() && n.render.is_atmos() {
                 bits.push("expect “Dolby Atmos” on the AVR (any sound mode)".into());
             }
+            if n.device.is_cast() && n.render.is_atmos() {
+                bits.push("Atmos needs the TV to pass it to the AVR (eARC, audio output Pass-through/Auto): then the AVR shows “Dolby Atmos”".into());
+            }
             if n.gain_db < -0.05 {
                 bits.push(format!("level match {:+.1} dB", n.gain_db));
             }
-            if let Some(h) = n.render.heard_lufs(n.bitstreamed()) {
+            if let Some(h) = n.render.heard_lufs(n.dialnormed()) {
                 bits.push(format!("≈ {:.0} LUFS at the speakers", h + n.gain_db));
             }
             ui.horizontal_wrapped(|ui| {
@@ -887,6 +1048,7 @@ impl PlayerApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let Some((key, idx, jump)) = self.confirm_loud.clone() else { return };
+        let casting = self.settings.device.is_cast();
         let mut open = true;
         let mut choice = 0;
         egui::Window::new("Much louder")
@@ -895,10 +1057,15 @@ impl PlayerApp {
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(format!("This version plays about {jump:.0} dB louder than what you just heard (Match levels is off)."));
-                ui.label(RichText::new("Turn the AVR down first, or let the Player match the level.").small().color(theme::MUTED));
+                if casting {
+                    ui.label(format!("This version plays about {jump:.0} dB louder than what you just heard (a cast file plays as it is)."));
+                    ui.label(RichText::new("Turn the volume down first.").small().color(theme::MUTED));
+                } else {
+                    ui.label(format!("This version plays about {jump:.0} dB louder than what you just heard (Match levels is off)."));
+                    ui.label(RichText::new("Turn the AVR down first, or let the Player match the level.").small().color(theme::MUTED));
+                }
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Match the level and play").strong()).clicked() {
+                    if !casting && ui.button(RichText::new("Match the level and play").strong()).clicked() {
                         choice = 1;
                     }
                     if ui.button("Play anyway").clicked() {
@@ -936,9 +1103,12 @@ impl PlayerApp {
     }
 }
 
-fn render_details(ui: &mut Ui, r: &Render, hdmi: bool, preferred: bool) {
+fn render_details(ui: &mut Ui, r: &Render, dev: &Device, preferred: bool) {
     ui.label(RichText::new(r.label()).strong());
+    let hdmi = dev.is_hdmi();
     let how = match (r.is_dolby(), hdmi) {
+        _ if dev.is_cast() && r.is_dolby() => "Cast as it is: the TV decodes it, or passes it to its AVR over eARC (Atmos intact)".to_string(),
+        _ if dev.is_cast() => format!("{}-ch cast as it is: whether it stays multichannel is up to the device", r.channels().max(2)),
         (true, true) => "Bitstreamed to the AVR, which decodes it (IEC 61937)".to_string(),
         (true, false) => "Decoded to stereo (the 5.1 bed: Atmos needs the AVR)".to_string(),
         (false, true) if r.channels() > 8 => format!("{} channels: too many for HDMI PCM", r.channels()),
@@ -959,7 +1129,7 @@ fn render_details(ui: &mut Ui, r: &Render, hdmi: bool, preferred: bool) {
         let tp = i.true_peak_dbtp.map(|t| format!(", {t:.1} dBTP")).unwrap_or_default();
         lines.push(format!("Master: {l:.1} LUFS{tp}"));
     }
-    if let Some(h) = r.heard_lufs(hdmi) {
+    if let Some(h) = r.heard_lufs(dev.immersive()) {
         lines.push(format!("At a fixed AVR volume: ≈ {h:.0} LUFS"));
     }
     if let Some(a) = &i.atmos {
@@ -1004,7 +1174,8 @@ fn meters(ui: &mut Ui, levels: &[f32], labels: &[String]) {
 /// Debug hook, as in `atmosify-gui`: `ATMOSIFY_SCREENSHOT=/tmp/p.ppm atmosify-player ~/Music`
 /// captures the window once the folder is scanned and probed, then exits. `ATMOSIFY_SHOT_NEW=1`
 /// marks every song new; `ATMOSIFY_SHOT_SELECT=1` selects the first; `ATMOSIFY_SHOT_WAIT_NEW=1`
-/// waits until a render lands after start-up (the GUI → Player flow).
+/// waits until a render lands after start-up (the GUI → Player flow); `ATMOSIFY_SHOT_DEVICE=NAME`
+/// selects the Cast device NAME once the network search is done (nothing is cast).
 struct Shot {
     path: PathBuf,
     idle: u32,
@@ -1016,7 +1187,9 @@ impl Shot {
     fn tick(&mut self, ctx: &egui::Context, app: &mut PlayerApp) {
         let probed = app.songs.iter().all(|s| s.renders.iter().all(|r| r.probe.is_some()));
         let wait_new = std::env::var("ATMOSIFY_SHOT_WAIT_NEW").is_ok_and(|v| v == "1") && app.new_keys.is_empty();
-        let busy = !app.scanned || !probed || wait_new;
+        let want_cast = std::env::var("ATMOSIFY_SHOT_DEVICE").ok();
+        let searching = want_cast.is_some() && matches!(app.cast_search, CastSearch::Searching);
+        let busy = !app.scanned || !probed || wait_new || searching;
         self.idle = if busy { 0 } else { self.idle + 1 };
         if self.idle == 2 {
             if std::env::var("ATMOSIFY_SHOT_NEW").is_ok_and(|v| v == "1") {
@@ -1024,6 +1197,11 @@ impl Shot {
             }
             if std::env::var("ATMOSIFY_SHOT_SELECT").is_ok_and(|v| v == "1") {
                 app.selected = app.songs.first().map(|s| s.key.clone());
+            }
+            if let Some(name) = &want_cast
+                && let Some(d) = app.casts.iter().find(|d| d.name.eq_ignore_ascii_case(name))
+            {
+                app.settings.device = Device::cast(d);
             }
         }
         if self.idle > 20 && !self.requested {
@@ -1078,6 +1256,15 @@ impl eframe::App for Gui {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.1.is_none() {
             eframe::set_value(storage, SETTINGS_KEY, &self.0.settings);
+        }
+    }
+
+    /// Stop a cast before the media server goes away with the process.
+    fn on_exit(&mut self) {
+        if let Some(n) = self.0.now.take()
+            && let State::Cast { cs } = n.state
+        {
+            cs.stop_and_wait(Duration::from_millis(1500));
         }
     }
 }

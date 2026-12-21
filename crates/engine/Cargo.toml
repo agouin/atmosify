@@ -26,6 +26,7 @@ directories.workspace = true
 realfft.workspace = true
 ort.workspace = true
 sha2.workspace = true
+native-tls.workspace = true
 
 [dev-dependencies]
 ebur128.workspace = true
