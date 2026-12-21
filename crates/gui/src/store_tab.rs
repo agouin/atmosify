@@ -1,5 +1,6 @@
 //! The Store tab (docs/shop-design.md §4.13): search the stores, compare their lossless offers
-//! and prices, buy (the store's page opens in the checkout window), and watch each purchase get
+//! and prices, buy (the store's page opens in the panel on the right, or the checkout window when
+//! the app window can't host it), and watch each purchase get
 //! filed and atmosified; ▶ Play hands it to the Library tab. This process also runs the shop's
 //! inbox and render queue while the app is open (unless `atmosify inbox watch` already does).
 
@@ -20,6 +21,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke, Ui, vec2};
 
 use crate::app::{App, SimpleOutput};
+use crate::checkout::embed::Browser;
 use crate::theme;
 
 enum Msg {
@@ -68,6 +70,9 @@ pub struct StoreTab {
     prices_mtime: Option<SystemTime>,
     done_seen: Option<HashSet<u64>>,
     checkout: Option<Child>,
+    /// The store pages' panel (`None` until first shown, or when the window can't host it).
+    browser: Option<Browser>,
+    browser_tried: bool,
     preview: Option<(String, Child)>,
     banner: Option<(String, bool)>,
     /// A render to play: the GUI switches to the Library tab and plays it.
@@ -101,6 +106,8 @@ impl StoreTab {
             prices_mtime: None,
             done_seen: None,
             checkout: None,
+            browser: None,
+            browser_tried: false,
             preview: None,
             banner: None,
             play: None,
@@ -297,16 +304,22 @@ impl StoreTab {
             Ok(id) => id,
             Err(e) => return self.banner = Some((format!("{e:#}"), true)),
         };
-        let cmd = serde_json::json!({ "open": o.url, "want": id, "make": recipe.make, "slider": recipe.slider }).to_string();
-        if let Err(e) = self.open_checkout(&cmd) {
-            return self.banner = Some((format!("Opening the checkout window: {e:#}"), true));
-        }
+        let place = if let Some(b) = &mut self.browser {
+            b.open(&o.url, Some(id), recipe);
+            "on the right"
+        } else {
+            let cmd = serde_json::json!({ "open": o.url, "want": id, "make": recipe.make, "slider": recipe.slider }).to_string();
+            if let Err(e) = self.open_checkout(&cmd) {
+                return self.banner = Some((format!("Opening the checkout window: {e:#}"), true));
+            }
+            "in the checkout window"
+        };
         let how = match o.store {
             "bandcamp" => "On Bandcamp: Buy Digital Track, pay, pick FLAC, Download.",
             "beatport" => "On Beatport: add the FLAC/WAV upgrade to the purchase, pay, then download the lossless file.",
             _ => "Buy the lossless (FLAC or WAV) download, then download it.",
         };
-        self.banner = Some((format!("{} – {}: the store opened in the checkout window. {how} It comes back here and is atmosified as {}.", s.artist, s.title, recipe_label(recipe)), false));
+        self.banner = Some((format!("{} – {}: the store opened {place}. {how} It comes back here and is atmosified as {}.", s.artist, s.title, recipe_label(recipe)), false));
         self.status_at = None;
     }
 
@@ -340,8 +353,31 @@ impl StoreTab {
 
     // ── UI ──────────────────────────────────────────────────────────────────────
 
-    pub fn show(&mut self, ui: &mut Ui, app: &mut App) {
+    /// `modal`: a dialog is up; the page (a window of its own) stays hidden so it can't cover it.
+    pub fn show(&mut self, ui: &mut Ui, app: &mut App, frame: &eframe::Frame, modal: bool) {
         self.ctx.request_repaint_after(Duration::from_secs(1));
+        if !self.browser_tried
+            && let Some(shop) = self.shop.clone()
+        {
+            self.browser_tried = true;
+            match Browser::new(frame, shop, Self::recipe(app)) {
+                Ok(mut b) => {
+                    // Test hook: open a page in the panel at once.
+                    if let Ok(u) = std::env::var("ATMOSIFY_STORE_OPEN") {
+                        b.open(&u, None, Self::recipe(app));
+                    }
+                    self.browser = Some(b);
+                }
+                Err(e) => tracing::info!("store pages open in the checkout window: {e:#}"),
+            }
+        }
+        // A click back in the app takes the keyboard back from the page.
+        if let Some(b) = &self.browser
+            && b.visible()
+            && ui.input(|i| i.pointer.any_pressed())
+        {
+            b.focus_app();
+        }
         if let Some(e) = &self.error {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.add_space(24.0);
@@ -354,12 +390,23 @@ impl StoreTab {
             self.top(ui, app);
             ui.add_space(6.0);
         });
-        egui::Panel::right("store-activity").resizable(true).default_size(380.0).min_size(300.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("store-activity-scroll").show(ui, |ui| {
-                ui.add_space(6.0);
-                self.activity_ui(ui);
+        if self.browser.is_some() {
+            let half = ui.available_width() * 0.52;
+            egui::Panel::right("store-browser").resizable(true).default_size(half).min_size(480.0).show(ui, |ui| self.browser_ui(ui, modal));
+            egui::Panel::bottom("store-activity-bottom").resizable(true).default_size(230.0).min_size(90.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("store-activity-scroll").show(ui, |ui| {
+                    ui.add_space(6.0);
+                    self.activity_ui(ui);
+                });
             });
-        });
+        } else {
+            egui::Panel::right("store-activity").resizable(true).default_size(380.0).min_size(300.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("store-activity-scroll").show(ui, |ui| {
+                    ui.add_space(6.0);
+                    self.activity_ui(ui);
+                });
+            });
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some((text, bad)) = self.banner.clone() {
                 egui::Frame::new().fill(if bad { Color32::from_rgb(0x4a, 0x23, 0x23) } else { theme::ACCENT_DIM }).corner_radius(6.0).inner_margin(9.0).show(ui, |ui| {
@@ -377,6 +424,55 @@ impl StoreTab {
             }
             egui::ScrollArea::vertical().id_salt("store-results").show(ui, |ui| self.results_ui(ui, app));
         });
+    }
+
+    /// The panel: a toolbar (back, forward, reload, the page's real address) over the page.
+    fn browser_ui(&mut self, ui: &mut Ui, modal: bool) {
+        let Some(b) = &mut self.browser else { return };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("⏴").on_hover_text("Back").clicked() {
+                b.back();
+            }
+            if ui.button("⏵").on_hover_text("Forward").clicked() {
+                b.forward();
+            }
+            if ui.button("⟳").on_hover_text("Reload").clicked() {
+                b.reload();
+            }
+            let url = b.url();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!url.is_empty(), egui::Button::new("Open in browser")).clicked() {
+                    let _ = Command::new("xdg-open").arg(&url).spawn();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if url.is_empty() {
+                        ui.label(RichText::new("Store pages open here").color(theme::MUTED));
+                    } else {
+                        let secure = url.starts_with("https://");
+                        ui.label(RichText::new(if secure { "🔒" } else { "⚠" }).color(if secure { theme::ACCENT } else { theme::WARN }))
+                            .on_hover_text(if secure { "A secure connection to this address" } else { "Not a secure connection" });
+                        ui.add(egui::Label::new(RichText::new(&url).monospace().small()).truncate()).on_hover_text(&url);
+                    }
+                });
+            });
+        });
+        ui.add_space(4.0);
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(0x1b, 0x1c, 0x1e));
+        if !modal {
+            b.place(rect, ui.ctx().pixels_per_point());
+        }
+    }
+
+    /// After the frame's UI: hide the page if it wasn't shown, and run its GTK loop.
+    pub fn end_frame(&mut self) {
+        if let Some(b) = &mut self.browser {
+            b.end_frame();
+            // The page lives on the app's frames: keep them coming (fast while it's on screen).
+            self.ctx.request_repaint_after(Duration::from_millis(if b.visible() { 16 } else { 250 }));
+        }
     }
 
     fn top(&mut self, ui: &mut Ui, app: &mut App) {
@@ -427,7 +523,8 @@ impl StoreTab {
             ui.add_space(12.0);
             ui.label(RichText::new("Search for a song. Each store's lossless offer is listed with its price: Bandcamp's from the store, Beatport's once you've opened its page (“seen”), the others on their pages.").color(Color32::from_gray(190)));
             ui.add_space(6.0);
-            ui.label(RichText::new("Buy opens the store in the checkout window: sign in once, pay in the store's own checkout, download FLAC or WAV. The download comes straight back, is filed in your music folder and atmosified; ▶ Play opens it in the Library.").color(theme::MUTED));
+            let place = if self.browser.is_some() { "on the right" } else { "in the checkout window" };
+            ui.label(RichText::new(format!("Buy opens the store {place}: sign in once, pay in the store's own checkout, download FLAC or WAV. The download comes straight back, is filed in your music folder and atmosified; ▶ Play opens it in the Library.")).color(theme::MUTED));
             return;
         };
         for n in &r.notes {

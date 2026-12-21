@@ -96,7 +96,7 @@ impl Shot {
 }
 
 impl eframe::App for Gui {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let app = &mut self.app;
         app.poll(&ctx);
@@ -164,7 +164,7 @@ impl eframe::App for Gui {
                     views::loading_overlay(&ctx, app);
                 }
             }
-            Tab::Store => self.store.show(ui, app),
+            Tab::Store => self.store.show(ui, app, frame, self.quit_dialog),
             Tab::Library => {
                 self.library.keyboard(&ctx);
                 self.library.show(ui);
@@ -173,6 +173,7 @@ impl eframe::App for Gui {
         views::dialogs(&ctx, app);
         views::toasts(&ctx, app);
         self.quit_guard(&ctx);
+        self.store.end_frame();
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -262,6 +263,17 @@ fn advanced(ui: &mut egui::Ui, app: &mut app::App) {
 }
 
 fn main() -> eframe::Result {
+    // The Store tab's panel puts the stores' pages in an X11 child window, which a Wayland window
+    // can't host: run through XWayland when there is one (crisp with GNOME's native XWayland
+    // scaling). ATMOSIFY_WAYLAND=1 keeps native Wayland; store pages then open in the checkout
+    // window. Before any thread exists, so changing the environment is sound.
+    // GTK too: with WAYLAND_DISPLAY unset, libwayland would still find the default socket.
+    if std::env::args().nth(1).as_deref() != Some("--checkout") && std::env::var_os("DISPLAY").is_some() && std::env::var_os("ATMOSIFY_WAYLAND").is_none() {
+        unsafe {
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::set_var("GDK_BACKEND", "x11");
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,atmosify=info".into()))
         .init();

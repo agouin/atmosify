@@ -32,5 +32,9 @@ rfd.workspace = true
 wry = "0.58"
 tao = "0.38"
 gtk = "0.19"
+# The Store tab's panel: the page's X window and keyboard focus.
+webkit2gtk = "3.1"
+gdkx11 = "0.19"
+x11-dl = "2.21"
 # Store cover art (already in the tree through eframe).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

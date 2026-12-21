@@ -170,6 +170,10 @@ pub struct Song {
     pub renders: Vec<Render>,
     /// The latest render's finish time.
     pub newest: SystemTime,
+    /// When the song first appeared: its earliest render's finish time. Songs are listed in this
+    /// order, oldest first, so a new song joins the end of the list (the play order) and a new
+    /// version of a song already there keeps its place.
+    pub added: SystemTime,
 }
 
 impl Song {
@@ -312,8 +316,9 @@ impl Scanner {
     pub fn songs(&self) -> Vec<Song> {
         let mut by_key: HashMap<String, Song> = HashMap::new();
         for r in self.renders.values() {
-            let s = by_key.entry(r.song_key()).or_insert_with(|| Song { key: r.song_key(), title: r.title(), renders: vec![], newest: SystemTime::UNIX_EPOCH });
+            let s = by_key.entry(r.song_key()).or_insert_with(|| Song { key: r.song_key(), title: r.title(), renders: vec![], newest: r.finished, added: r.finished });
             s.newest = s.newest.max(r.finished);
+            s.added = s.added.min(r.finished);
             s.renders.push(r.clone());
         }
         let mut songs: Vec<Song> = by_key.into_values().collect();
@@ -324,7 +329,7 @@ impl Scanner {
                 s.title = r.title();
             }
         }
-        songs.sort_by(|a, b| b.newest.cmp(&a.newest).then_with(|| a.title.cmp(&b.title)));
+        songs.sort_by(|a, b| a.added.cmp(&b.added).then_with(|| a.title.cmp(&b.title)));
         songs
     }
 }
@@ -381,6 +386,34 @@ mod tests {
 
         std::fs::remove_file(out.join("A - A - Song [Stereo].flac")).unwrap();
         assert!(s.scan(), "a deleted media file drops its render");
+        assert_eq!(s.songs()[0].renders.len(), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn new_songs_join_the_end_and_new_versions_keep_their_place() {
+        let root = std::env::temp_dir().join(format!("atmosify-lib-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let t0 = SystemTime::now() - std::time::Duration::from_secs(3600);
+        let render = |name: &str, hash: &str, layout: &str, mins: u64| {
+            let media = root.join(format!("{name} [{layout}].flac"));
+            let side = root.join(format!("{name} [{layout}].atmosify.json"));
+            std::fs::write(&media, b"x").unwrap();
+            std::fs::write(&side, sidecar(layout, hash, -9.0, false)).unwrap();
+            let f = std::fs::File::options().write(true).open(&side).unwrap();
+            f.set_modified(t0 + std::time::Duration::from_secs(60 * mins)).unwrap();
+        };
+        render("A - Old", "h1", "5.1.2-RH", 0);
+        render("A - New", "h2", "5.1.2-RH", 10);
+        let mut s = Scanner::new(&root);
+        s.scan();
+        let titles = |s: &Scanner| s.songs().iter().map(|x| x.title.clone()).collect::<Vec<_>>();
+        assert_eq!(titles(&s), ["A - Old", "A - New"], "oldest first: the newest is next in line");
+        // A new version of the old song doesn't move it to the end.
+        render("A - Old", "h1", "Stereo", 20);
+        s.scan();
+        assert_eq!(titles(&s), ["A - Old", "A - New"]);
         assert_eq!(s.songs()[0].renders.len(), 2);
         std::fs::remove_dir_all(&root).ok();
     }
