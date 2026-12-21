@@ -15,6 +15,8 @@ use atmosify_engine::separate::{self, Device};
 use atmosify_engine::{Progress, SceneEdits, Target, Track, bitstream, cast, hdmi, ingest, qc, session, testgen};
 use clap::{Parser, Subcommand};
 
+mod shop;
+
 #[derive(Parser)]
 #[command(name = "atmosify", version, about = "Stereo → immersive (5.1.2-RH live, 7.1.4, 9.1.6, binaural…)")]
 struct Cli {
@@ -183,6 +185,29 @@ enum Cmd {
         file: PathBuf,
         #[arg(long, default_value = "balanced")]
         preset: String,
+    },
+    /// The Downloads inbox: lossless downloads are filed under your music folder and rendered
+    /// (real Atmos by default) into the Atmosify folder for the Player (docs/shop-design.md).
+    Inbox {
+        #[command(subcommand)]
+        cmd: shop::InboxCmd,
+    },
+    /// Search the stores: songs with each store's lossless offer and price (the Store window's search).
+    Search {
+        query: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// File lossless songs (or album ZIPs) into the library as the inbox does, and render them.
+    Import {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Leave the originals where they are (default: move them into the library).
+        #[arg(long)]
+        copy: bool,
+        /// File only; don't render.
+        #[arg(long)]
+        no_render: bool,
     },
 }
 
@@ -625,6 +650,9 @@ fn main() -> Result<()> {
                 println!("{q:<6} → {}", separate::plan_for(q).map(|p| p.describe()).unwrap_or_else(|| "(no model installed)".into()));
             }
         }
+        Cmd::Search { query, json } => return shop::search(&query.join(" "), json),
+        Cmd::Inbox { cmd } => return shop::inbox(cmd, &cli.room, &cli.sep_device),
+        Cmd::Import { files, copy, no_render } => return shop::import(files, copy, no_render, &cli.room, &cli.sep_device),
         Cmd::Bench { file, preset } => {
             let (p, engine, _) = resolve_knobs(&Knobs { preset, set: vec![] })?;
             let t0 = std::time::Instant::now();

@@ -55,7 +55,11 @@ pub fn requested_in(dir: &Path, own_pid: u32, since: SystemTime) -> bool {
     let (Some(pid), Some(at)) = (it.next().and_then(|p| p.parse::<u32>().ok()), it.next().and_then(|m| m.parse::<u128>().ok())) else {
         return false;
     };
-    pid != own_pid && at >= ms(since)
+    // Since the Library became a tab, one process can hold the output in one part (the Atmosify
+    // tab's preview) and ask for it from another (the Library). A part's own request is written
+    // before it retries the open, so it is always older than its own claim: own-process requests
+    // count only when strictly newer than the claim.
+    if pid == own_pid { at > ms(since) } else { at >= ms(since) }
 }
 
 /// While a bitstream runs: when another app asks for the device, set `evicted` and `stop` (the
@@ -100,14 +104,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_request_reaches_other_holders_only() {
+    fn a_request_reaches_holders_that_claimed_before_it() {
         let dir = std::env::temp_dir().join(format!("atmosify-handoff-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let opened = SystemTime::now() - Duration::from_millis(5);
         assert!(!requested_in(&dir, 1, opened), "no request yet");
         request_in(&dir, 2);
         assert!(requested_in(&dir, 1, opened), "the holder sees another app's request");
-        assert!(!requested_in(&dir, 2, opened), "an app never answers its own request");
+        assert!(requested_in(&dir, 2, opened), "another part of the same app asking after the claim counts");
+        let claimed_after = SystemTime::now() + Duration::from_millis(5);
+        assert!(!requested_in(&dir, 2, claimed_after), "an app never answers the request it made before its claim");
         let later = SystemTime::now() + Duration::from_secs(1);
         assert!(!requested_in(&dir, 1, later), "a request older than the claim is stale");
         std::fs::remove_dir_all(&dir).ok();

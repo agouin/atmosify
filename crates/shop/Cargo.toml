@@ -1,0 +1,20 @@
+[package]
+name = "atmosify-shop"
+description = "Atmosify shop: the Downloads inbox, the source library and the render queue (docs/shop-design.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+atmosify-core.workspace = true
+atmosify-engine.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+blake3.workspace = true
+directories.workspace = true
+zip.workspace = true
+ureq.workspace = true

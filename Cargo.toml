@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/dsp", "crates/engine", "crates/cli", "crates/gui"]
+members = ["crates/core", "crates/dsp", "crates/engine", "crates/shop", "crates/cli", "crates/gui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ publish = false
 atmosify-core = { path = "crates/core" }
 atmosify-dsp = { path = "crates/dsp" }
 atmosify-engine = { path = "crates/engine" }
+atmosify-shop = { path = "crates/shop" }
 
 anyhow = "1"
 thiserror = "2"
@@ -36,6 +37,10 @@ rfd = "0.18"
 # Neural separation (D4). The CUDA build still runs on the CPU EP when CUDA libraries are absent.
 ort = { version = "=2.0.0-rc.15", features = ["cuda", "preload-dylibs"] }
 sha2 = "0.10"
+# Shop (docs/shop-design.md): reading ZIP downloads from stores. Inflate only (pure-Rust zlib-rs).
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+signal-hook = "0.3"
+ureq = { version = "3", features = ["json"] }
 # Google Cast (TLS to the device; the system OpenSSL, already used by ort-sys's build).
 native-tls = "0.2"
 

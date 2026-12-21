@@ -59,6 +59,17 @@ impl Output {
     }
 }
 
+/// The app's tabs: Studio (Simple / Advanced), the Store, the Library (the player).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tab {
+    /// Was "Atmosify" (settings saved before the rename still load).
+    #[default]
+    #[serde(alias = "Atmosify")]
+    Studio,
+    Store,
+    Library,
+}
+
 /// Simple mode (the default: one slider, DESIGN §14.2) or Advanced (every knob, §14.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -120,7 +131,8 @@ pub fn default_folder() -> PathBuf {
 #[serde(default)]
 pub struct Settings {
     pub mode: Mode,
-    /// The Atmosify folder: renders go here (both modes) and the Player plays from here.
+    pub tab: Tab,
+    /// The Atmosify folder: renders go here (both modes) and the Library plays from here.
     /// `None`: `~/Music/atmosify`.
     pub folder: Option<PathBuf>,
     pub simple_output: SimpleOutput,
@@ -145,6 +157,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             mode: Mode::Simple,
+            tab: Tab::Studio,
             folder: None,
             simple_output: SimpleOutput::Atmos,
             // Max Wow: the in-room favourite so far (first real-Atmos listen, 2026-12-13).
@@ -238,6 +251,8 @@ pub struct App {
     pub bufs: Option<(Arc<PlayBuf>, Arc<PlayBuf>)>,
     pub export_progress: Option<Arc<Progress>>,
     pub exported: Vec<PathBuf>,
+    /// A render for the Library tab to play (the GUI switches to it).
+    pub play_in_library: Option<PathBuf>,
     /// Real-Atmos (AWS MediaConvert) settings from `atmosify atmos setup`; `None` until then.
     pub atmos: Option<AtmosConfig>,
     pub bitstream: Option<BitstreamRun>,
@@ -347,6 +362,7 @@ impl App {
             bufs: None,
             export_progress: None,
             exported: vec![],
+            play_in_library: None,
             atmos: AtmosConfig::load().unwrap_or_else(|e| {
                 toasts.push(Toast { text: format!("Atmos config: {e:#}"), error: true, at: Instant::now() });
                 None
@@ -406,24 +422,10 @@ impl App {
         self.settings.mode = m;
     }
 
-    /// Open `atmosify-player` (next to this binary, else on PATH) on the Atmosify folder.
-    pub fn open_player(&mut self) {
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| p.with_file_name("atmosify-player"))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("atmosify-player"));
-        let dir = self.folder();
-        match std::process::Command::new(&exe).arg(&dir).spawn() {
-            Ok(mut child) => {
-                // Reap it when it exits (no zombie while the GUI stays open).
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                self.toast(format!("Player opened on {}", dir.display()));
-            }
-            Err(e) => self.error(format!("Opening the Player ({}): {e}", exe.display())),
-        }
+    /// Switch to the Library tab, playing `play` (a render) if given.
+    pub fn open_library(&mut self, play: Option<PathBuf>) {
+        self.settings.tab = Tab::Library;
+        self.play_in_library = play;
     }
 
     /// Show the render folder in the file manager.
@@ -1416,5 +1418,17 @@ impl App {
 
     pub fn save_settings(&self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::Tab;
+
+    #[test]
+    fn settings_saved_before_the_rename_still_load() {
+        assert_eq!(serde_json::from_str::<Tab>("\"Atmosify\"").unwrap(), Tab::Studio);
+        assert_eq!(serde_json::from_str::<Tab>("\"Studio\"").unwrap(), Tab::Studio);
+        assert_eq!(serde_json::to_string(&Tab::Studio).unwrap(), "\"Studio\"");
     }
 }

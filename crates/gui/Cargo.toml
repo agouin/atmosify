@@ -1,6 +1,6 @@
 [package]
 name = "atmosify-gui"
-description = "The Atmosify desktop GUI (Simple and Advanced modes) and the Atmosify Player"
+description = "The Atmosify desktop app (Studio, Store and Library tabs) and the standalone Player"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,11 +12,12 @@ path = "src/main.rs"
 
 [[bin]]
 name = "atmosify-player"
-path = "src/player/main.rs"
+path = "src/player/bin.rs"
 
 [dependencies]
 atmosify-core.workspace = true
 atmosify-engine.workspace = true
+atmosify-shop.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,3 +28,9 @@ tracing-subscriber.workspace = true
 directories.workspace = true
 eframe.workspace = true
 rfd.workspace = true
+# The checkout window (atmosify-gui --checkout): the stores' pages in WebKitGTK.
+wry = "0.58"
+tao = "0.38"
+gtk = "0.19"
+# Store cover art (already in the tree through eframe).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

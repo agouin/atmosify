@@ -1,11 +1,14 @@
 # Atmosify Shop: search → buy → atmosify
 
-> **Status:** Proposal v0.2, for iteration · **Date:** 2026-12-17
+> **Status:** v0.5: S-A (inbox) and S-B (the Store, now a tab of the app) built; S-C onward proposed · **Date:** 2026-12-21
 > **One-liner:** Search for a song in Atmosify and click **Buy ↗** to buy it in the browser. When the lossless file lands in Downloads, Atmosify files it in your music folder and renders it as real Atmos. It then shows up in the Player.
 > Kept out of `DESIGN.md` until accepted, because another session has uncommitted v0.13 edits there. When folded in, it becomes §21, and decisions DS1–DS5 take the next free D-numbers.
 
 | Version | Changes |
 |---|---|
+| v0.5 | **One app** (your call: "not a separate application"): `atmosify-gui` gets three tabs, **✦ Studio** (Simple / Advanced; named Atmosify at first), **🛒 Store** and **▶ Library** (the Player).<br>**Store tab:** native egui, with search, cover art, ▶ preview (ffplay), offers, Activity, and a recipe shared with Simple mode's slider and *Make*. The app runs the shop runner (inbox + render queue) while it is open, and quitting mid-render asks first.<br>**Checkout window:** wry can only embed a webview in a foreign window on X11, never on Wayland, so store pages open in the checkout window, `atmosify-gui --checkout`, a second process of the same app. It has the same toolbar and persistent profile as before, so sign-ins carry over, and the same `atmosify` app id. Buy sends it `{"open","want","make","slider"}` on stdin. It files downloads itself and reports them in `shop/downloads.json`; the app renders them.<br>**Library tab:** the Player as a module (`crates/gui/src/player/`), also still the standalone `atmosify-player`. It follows the Atmosify folder (either side can change it), ▶ Play in the Store selects and plays the render, and the HDMI handoff now also works between parts of one process (an own-process request counts when newer than the claim).<br>**Also:** the separate `atmosify-store` app is gone, `install.sh` installs one menu entry (and removes the old Player/Store ones), and the Cast branch (Player Google Cast, v0.14) is merged in. **Verified headless:** search in the tab with cover art; the Library listing; a checkout-window download filed with its Want's name and rendered by the app with its recipe, then shown ✓ with ▶ Play. |
+| v0.4 | **S-B built as the Atmosify Store** (§4.13), with your v0.4 goals: store *inside* Atmosify, search, venues and prices, buy within Atmosify, then atmosify and play with the fewest steps.<br>• `atmosify-store`, a tao + wry (WebKitGTK) window. Atmosify's page is on the left (search, offers, recipe, activity). The stores' **own pages** are on the right, in an embedded browser with a persistent profile, so buying happens *inside* Atmosify while you still pay on the store's checkout (DS1 holds).<br>• Downloads there are caught (never left in ~/Downloads), filed with their Want's name and recipe, and rendered. **▶ Play** opens the Player.<br>**Search sources found by probing:** the iTunes Search API is official and keyless (identity, artwork, preview). Bandcamp's search and mobile endpoints answer a generic client and give real prices; Monstercat runs its own Bandcamp store (music.monstercat.com), so Bad Computer songs are **$1.29 FLAC/WAV**. Beatport, Qobuz and Traxsource refuse non-browser requests (Cloudflare / Akamai 403), so they are links; a **Beatport page you open is read** for its prices (`__NEXT_DATA__`: price, ISRC, length) and later searches show them as *seen*, nothing fetched. SoundScout's search is app-only, so it is a link for Monstercat songs.<br>**Also:** Wants (§4.5) with recipes; hints name untagged downloads only; a runner lock (one inbox per machine); `atmosify search`; 🛒 Store in the GUI; `install.sh` installs `atmosify-store` + menu entry. MusicBrainz is dropped from the live path (often 503); ISRCs come from Bandcamp/Beatport. |
+| v0.3 | **S-A built** (§4.12): crate `atmosify-shop`, `atmosify inbox watch/scan/status/retry/render/service`, `atmosify import`. Verified end to end in a scratch home: an untagged DJ-store WAV, an album ZIP with cover, a Firefox `.part` download, a rejected MP3 and a skipped clip; four 5.1.2-RH renders, then one real-Atmos clip through AWS (`Dolby Digital Plus + Dolby Atmos`, 5.1.2-FH feed, ≈ $0.005) and a cap hold.<br>**Changes from v0.2:** v0.13's GUI folder became the *Atmosify* folder (renders only), so `shop.toml` has `library_dir` (default the XDG music folder, `~/Music`) and `renders_dir` (default `~/Music/atmosify`, the GUI and Player default). The shared `atmosify.toml` is deferred to S-B. The watcher runs headless (a systemd user unit) instead of inside the GUI; the GUI tab comes with search in S-B. **SoundScout is the first store to try** (open question 8). |
 | v0.2 | **Your answers folded in.**<br>• Genre order (EDM first, then rock, alternative, emo and punk) → per-label store routes.<br>• No Qobuz Sublime.<br>• CD ripping later (S-E).<br>• Sources are filed into the **configured music folder**.<br>• Default render is **Atmos 5.1.2-FH with real Atmos (AWS) on**.<br>• Per-track FLAC/WAV buying for now; Bandcamp sync undecided.<br>**Fits v0.13:** the music folder and Player (§14.2, §14.4) are reused, and the watcher **polls** like the Player (D21) rather than using inotify. The SQLite library is replaced by JSON files plus the Player's sidecar scan, so no new dependency.<br>**New:**<br>• Monstercat Gold → **SoundScout** (§1.2).<br>• Your first batch, Bad Computer, resolved on MusicBrainz (§1.6). It is the S-B acceptance test.<br>• Artist view with multi-select Wants.<br>• WAV is packed to FLAC bit-exactly on import.<br>• A monthly AWS spending cap. |
 | v0.1 | Research and first design. |
 
@@ -258,6 +261,61 @@ album  = false
 
 `ureq` (blocking, rustls; same reasoning as D17), `zip`, `unicode-normalization`, `strsim`, and later `keyring` (S-D). No SQLite and no inotify crate. FLAC packing and tagging use the ffmpeg already required (`-c:a flac`, metadata and cover mapping), with a PCM hash compare for the bit-exact check.
 
+### 4.12 As built (S-A, v0.3)
+
+```
+atmosify inbox watch            # run in a terminal (Ctrl-C stops; a render in flight is cancelled + requeued)
+atmosify inbox service --install   # or: a systemd user unit, then systemctl --user enable --now atmosify-inbox.service
+atmosify inbox status           # config, queue, AWS estimate this month, recent downloads
+atmosify inbox retry [ID…] [--over-cap]   # failed or held renders back in the queue
+atmosify import FILE|ZIP… [--copy] [--no-render]
+```
+
+- **Config:** `~/.config/atmosify/shop.toml`, written with comments on first use. **State:** `~/.local/share/atmosify/shop/`: `inbox.json` (the watermark, handled files), `library.json`, `queue.json`, `aws-spend.json`, under one file lock. `ATMOSIFY_SHOP_HOME=DIR` moves both, for trial runs.
+- **Watermark:** the first run records the time. Older files in the inbox are never touched, by mtime *or* ctime, because a browser may stamp the server's Last-Modified but its final rename sets ctime.
+- **Render:** `anchors.at(slider)` → stems (`render.device`, default auto) → `export::export` with Simple mode's targets and 24-bit FLAC, `SceneEdits::default()`, preset name = the anchor's name. It is skipped when a sidecar with the same `input_hash` + preset + layout already exists. Atmos estimates come from `AtmosConfig::estimate_usd` and are summed per UTC month.
+- **Not yet:** Wants, search, store links and the GUI tab (S-B). Every lossless arrival is rendered with the config's recipe.
+
+### 4.13 As built (S-B, v0.4): the Store window
+
+```
+┌ ✦ Atmosify Store ──────────────── [▶ Player] ┬ ← → ⟳ 🔒 https://music.monstercat.com/track/riddle   [Open in browser] ┐
+│ Atmosify as [Max Faithful|Balanced|●Max Wow] │                                                                       │
+│ Make [●Dolby Atmos (AWS)|5.1.2-RH|Both]      │        the store's own page (Bandcamp, Beatport, Qobuz…):            │
+│ ≈ $0.03 a song · $0.27 of $5.00 this month   │        sign in once, pay in its checkout, download FLAC/WAV          │
+│ [ bad computer riddle            ] [Search]  │                                                                       │
+│ ┌──┐ Riddle                                  │                                                                       │
+│ │▶ │ Bad Computer · 3:48 · 2020 · Monstercat │                                                                       │
+│ └──┘ ✓ Atmos 5.1.2-FH [▶ Play]               │                                                                       │
+│  Bandcamp best  $1.29  FLAC·WAV…     [Buy]   │                                                                       │
+│  SoundScout     Subscription         [Open]  │                                                                       │
+│  Beatport       $1.49 seen  WAV·AIFF [Open]  │                                                                       │
+│  Qobuz          Price on page  FLAC  [Open]  │                                                                       │
+│ ACTIVITY                                     │                                                                       │
+│ ✦ Bad Computer - Riddle  Encoding Atmos ▓▓░  │                                                                       │
+│ ✓ Bad Computer - Clarity          [▶ Play]   │                                                                       │
+└──────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────┘
+```
+
+- **Two web contexts.**
+  - The left page is served from `atmosify://app/`, and its API is at `atmosify://app/api/…`. It is registered only on the left context, and each call carries a per-launch token.
+  - Store pages run in a separate context, with persistent cookies in `~/.local/share/atmosify/store-web/`, no IPC and no access to the API.
+  - The left page can only navigate within `atmosify://`; links it opens go to the store pane.
+- **Toolbar:** a native GTK back/forward/reload bar, the page's real address and padlock, and *Open in browser*. Checkout popups (PayPal and the like) open as real windows.
+- **Downloads in the store pane** are saved to `shop/incoming/`, never `~/Downloads`. They are imported on a worker thread with the current Want as a *hint*:
+  - The hint names a file with no title tag (a DJ-store WAV).
+  - A file with its own tags must match a Want, so a second song bought on the same page isn't mislabelled.
+  - A download no Want claims is rendered with the Store's current recipe.
+  - A lossy download is kept in `incoming/` and shown as *not used*.
+- **Runner:** the Store runs the inbox and render loop unless another process holds `shop/runner.lock` (e.g. `atmosify inbox watch`). Closing the window while something is downloading or rendering hides it and exits when done, with a notification.
+- **Page readers** (`crates/store/src/pages.rs`) are read-only scripts run on store pages you open, after they load. Beatport is done: its `__NEXT_DATA__` listing gives title, mix, artists, price, ISRC, length and track id. Sightings are kept in `shop/prices.json` (60 days). Seen prices are not counted for *best*, because Beatport's WAV/AIFF may cost more at checkout.
+- **Verified headless (Xvfb):**
+  - **Search.** Bad Computer songs show Bandcamp at $1.29, SoundScout, and Beatport at $1.49 *seen*.
+  - **Store pages.** Bandcamp, Beatport, Qobuz and SoundScout load in the embedded browser.
+  - **Download path.** A local server played the store: an untagged WAV was downloaded in the store pane, named from Want #1 (*Bad Computer – Clarity*), packed to FLAC, filed, rendered with the Want's recipe, then shown as ✓ with ▶ Play.
+  - **Not yet verified:** a real checkout. It needs you, and money.
+- **Test caveat:** under Xvfb, `WEBKIT_DISABLE_COMPOSITING_MODE=1` leaves the left page unpainted. That is a test artifact; leave the variable unset.
+
 ---
 
 ## 5. GUI: *Get music* tab (Simple mode)
@@ -297,8 +355,8 @@ atmosify shop status
 
 | Phase | Scope | Network | Exit test |
 |---|---|---|---|
-| **S-A: inbox loop** | Shared `music_dir`, `shop` crate, polling watcher, safe unzip, gate, WAV→FLAC, filing, render queue on the Simple-mode recipe, AWS cap, `import`, `inbox` | none (AWS as today) | A Beatport-style WAV dropped into `~/Downloads` becomes `Music/…/…flac`, and an Atmos `.mp4` appears in the Player |
-| **S-B: search and buy** | MusicBrainz songs and artist search, `stores.toml` with routes, Wants (single and batch), matcher, "owned", *Get music* tab, `find` / `want` | MusicBrainz | **Bad Computer batch:** artist search → tick ten → Buy → buy on Beatport (or SoundScout) → ten Atmos files in the Player, Wants *done*. *Walking on the Moon* goes through the loose-Want path |
+| **S-A: inbox loop** ✅ v0.3 | Shared `music_dir`, `shop` crate, polling watcher, safe unzip, gate, WAV→FLAC, filing, render queue on the Simple-mode recipe, AWS cap, `import`, `inbox` | none (AWS as today) | A Beatport-style WAV dropped into `~/Downloads` becomes `Music/…/…flac`, and an Atmos `.mp4` appears in the Player |
+| **S-B: search and buy** ✅ v0.4, as the Store window (§4.13) | MusicBrainz songs and artist search, `stores.toml` with routes, Wants (single and batch), matcher, "owned", *Get music* tab, `find` / `want` | MusicBrainz | **Bad Computer batch:** artist search → tick ten → Buy → buy on Beatport (or SoundScout) → ten Atmos files in the Player, Wants *done*. *Walking on the Moon* goes through the loose-Want path |
 | **S-C: free and polish** | Internet Archive inline download, whole-album Wants, notifications | + archive.org | One-click live recording → Atmos |
 | **S-D: accelerators** (optional) | Bandcamp inline search and collection sync (if you decide yes), Qobuz with a partner key, pasted streaming links via Odesli | + stores | Bandcamp purchase lands with no browser download |
 | **S-E: later** | CD ripping (`cyanrip`, USB drive), *official Atmos mix exists* badge (TIDAL `mediaTags`) | + tidal | Used CD → Atmos with AccurateRip in the provenance |
@@ -339,9 +397,9 @@ atmosify shop status
 5. ✅ Default render: Atmos 5.1.2-FH with real Atmos on.
 6. **Still open:** the Bandcamp sync. Per-track buying is fine for now, so S-D can wait.
 7. **New:** which *Walking on the Moon* do you mean (another artist, a remix, a link)?
-8. **New:** try SoundScout's free trial for the Monstercat songs (and report formats, cap, keep-after-cancel), or go straight to Beatport?
-9. **New:** OK to move `music_dir` into a shared `~/.config/atmosify/atmosify.toml` (touches v0.13 code)?
-10. **New:** is the AWS cap of $5/month right?
+8. ✅ SoundScout's free trial first, for the Monstercat songs. Still to learn from it: the formats, the download cap, and whether you keep the files after cancelling. Beatport is the fallback.
+9. Deferred to S-B: a shared `atmosify.toml` for the folders (S-A uses `shop.toml`'s `library_dir` and `renders_dir`, defaults matching the GUI's).
+10. ✅ AWS cap $5/month (`aws_monthly_cap_usd`).
 11. MusicBrainz contact for the User-Agent: a URL or address you're happy to send, or leave it generic.
 
 ---
