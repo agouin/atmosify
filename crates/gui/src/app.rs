@@ -9,16 +9,93 @@ use std::time::{Duration, Instant};
 use atmosify_core::project::{ExportSettings, Project};
 use atmosify_core::{Analysis, EngineKind, LayerOverride, Layout, ParamSchema, ParamValues, Preset, PresetLibrary, RoomProfile, Value};
 use atmosify_engine::atmos::{self, AtmosConfig};
-use atmosify_engine::export::{Bits, ExportOptions, FileFormat};
 use atmosify_engine::hdmi::{self, HdmiPcm};
 use atmosify_engine::playback::{OutputDevice, PlayBuf, Player};
 use atmosify_engine::separate::{self, Device, SepPlan};
 use atmosify_engine::stems::StemData;
 use atmosify_engine::{Progress, SceneEdits, Target, Track, bitstream, handoff, ingest, journal};
+use atmosify_shop::Make;
+use atmosify_shop::queue::{Job, Studio, StudioSong};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use crate::worker::{Msg, RenderInfo, Worker};
+use crate::picker::Picker;
+use crate::worker::{Msg, RenderInfo, SongInfo, Worker};
+
+/// What the file dialog offers and a dropped folder is searched for.
+pub const AUDIO_EXT: &[&str] = &["flac", "wav", "mp3", "ogg", "opus", "m4a", "aac", "aiff", "aif", "alac", "wv", "ape"];
+
+/// What an open file chooser is for. Saves carry what was there when it opened.
+enum Choice {
+    Folder,
+    Open,
+    Add,
+    /// For the song at this path.
+    ImportAnalysis(PathBuf),
+    ExportAnalysis(Arc<Analysis>),
+    SaveProject(Box<Project>),
+    LoadProject,
+    Room,
+}
+
+/// A song selected in the Studio.
+pub struct Pick {
+    pub path: PathBuf,
+    /// Tags and length; `None` while they are read, an error if it isn't playable audio.
+    pub info: Option<Result<SongInfo, String>>,
+    /// Already sent to the queue (a single song stays open afterwards).
+    pub queued: bool,
+}
+
+impl Pick {
+    pub fn song(&self) -> Option<&SongInfo> {
+        self.info.as_ref()?.as_ref().ok()
+    }
+
+    pub fn failed(&self) -> Option<&str> {
+        self.info.as_ref()?.as_ref().err().map(String::as_str)
+    }
+
+    pub fn name(&self) -> String {
+        match self.song() {
+            Some(s) => s.name.clone(),
+            None => self.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        }
+    }
+}
+
+/// The songs among `paths`: files as they are, folders searched (sorted by path, hidden ones
+/// skipped).
+fn expand_songs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    fn is_song(p: &Path) -> bool {
+        p.extension().is_some_and(|e| AUDIO_EXT.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+    }
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            // The entry's own type: links to folders aren't followed (they could loop).
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth > 0 {
+                    walk(&p, depth - 1, out);
+                }
+            } else if is_song(&p) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = vec![];
+    for p in paths {
+        if p.is_dir() {
+            walk(p, 4, &mut out);
+        } else if is_song(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
 
 /// Where live playback goes (DESIGN §14.1 output selector).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +188,14 @@ impl SimpleOutput {
 
     pub fn uses_atmos(self) -> bool {
         self != SimpleOutput::Pcm
+    }
+
+    pub fn make(self) -> Make {
+        match self {
+            SimpleOutput::Atmos => Make::Atmos,
+            SimpleOutput::Pcm => Make::Pcm,
+            SimpleOutput::Both => Make::Both,
+        }
     }
 }
 
@@ -240,6 +325,13 @@ pub struct App {
     pub character: f32,
 
     pub worker: Worker,
+    picker: Picker<Choice>,
+    /// The songs Atmosify / Render queues, all with the current settings.
+    pub picks: Vec<Pick>,
+    /// The song open (or opening) for the preview: one of `picks`.
+    pub open_path: Option<PathBuf>,
+    /// Songs to queue; the window hands them to the shared queue.
+    pub outbox: Vec<StudioSong>,
     pub track: Option<Arc<Track>>,
     pub load_gen: u64,
     pub load_progress: Option<Arc<Progress>>,
@@ -249,7 +341,7 @@ pub struct App {
     pub render: Option<Arc<RenderInfo>>,
     pub render_error: Option<String>,
     pub bufs: Option<(Arc<PlayBuf>, Arc<PlayBuf>)>,
-    pub export_progress: Option<Arc<Progress>>,
+    /// The open song's files from its last queued render.
     pub exported: Vec<PathBuf>,
     /// A render for the Library tab to play (the GUI switches to it).
     pub play_in_library: Option<PathBuf>,
@@ -278,8 +370,6 @@ pub struct App {
     pub resume_after_render: bool,
     /// Play was pressed while another app held the HDMI output: retry until this deadline.
     pub play_retry: Option<Instant>,
-    /// Render was pressed while the stems are still separating: export when they arrive.
-    pub pending_export: bool,
     /// Knob edits not yet journaled: one entry per knob once the edit settles, not per frame.
     pending_journal: std::collections::BTreeMap<String, Value>,
     /// Per-layer overrides and accent rules (saved with the project).
@@ -351,6 +441,10 @@ impl App {
             room,
             settings,
             worker: Worker::new(cc.egui_ctx.clone()),
+            picker: Picker::default(),
+            picks: vec![],
+            open_path: None,
+            outbox: vec![],
             track: None,
             load_gen: 0,
             load_progress: None,
@@ -360,7 +454,6 @@ impl App {
             render: None,
             render_error: None,
             bufs: None,
-            export_progress: None,
             exported: vec![],
             play_in_library: None,
             atmos: AtmosConfig::load().unwrap_or_else(|e| {
@@ -385,7 +478,6 @@ impl App {
             dialogs: Dialogs { snapshot_slider: 0.5, ..Default::default() },
             resume_after_render: false,
             play_retry: None,
-            pending_export: false,
             pending_journal: Default::default(),
             edits: SceneEdits::default(),
             sep_gen: 0,
@@ -396,8 +488,9 @@ impl App {
         if app.settings.mode == Mode::Simple {
             app.set_character_force(app.settings.slider);
         }
-        if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
-            app.open(path);
+        let songs: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+        if !songs.is_empty() {
+            app.open_many(songs);
         }
         app
     }
@@ -412,9 +505,48 @@ impl App {
     pub fn pick_folder(&mut self) {
         let cur = self.folder();
         let start = if cur.is_dir() { cur } else { cur.parent().map(Path::to_path_buf).unwrap_or_else(default_music_dir) };
-        if let Some(d) = rfd::FileDialog::new().set_directory(start).pick_folder() {
-            self.settings.folder = Some(d);
-            self.settings.export_dir = None;
+        self.choose(Choice::Folder, move || rfd::FileDialog::new().set_directory(start).pick_folder().map(|d| vec![d]));
+    }
+
+    /// Open a file chooser; `chosen` gets the answer in a later frame.
+    fn choose(&mut self, what: Choice, run: impl FnOnce() -> Option<Vec<PathBuf>> + Send + 'static) {
+        if !self.picker.show(&self.worker.ctx, what, run) {
+            self.toast("A file chooser is already open");
+        }
+    }
+
+    /// A chooser was answered. The app stayed usable meanwhile, so the song may have changed.
+    fn chosen(&mut self, what: Choice, paths: Vec<PathBuf>) {
+        let first = paths[0].clone();
+        match what {
+            Choice::Folder => {
+                self.settings.folder = Some(first);
+                self.settings.export_dir = None;
+            }
+            Choice::Open => self.open_many(paths),
+            Choice::Add => self.add_songs(paths),
+            Choice::ImportAnalysis(song) => {
+                if self.open_path.as_ref() == Some(&song) {
+                    self.import_analysis(&first);
+                } else {
+                    self.error("Import: that song isn't open any more");
+                }
+            }
+            Choice::ExportAnalysis(a) => match serde_json::to_string_pretty(&*a).map_err(std::io::Error::other).and_then(|t| std::fs::write(&first, t)) {
+                Ok(()) => self.toast(format!("Saved {}", first.display())),
+                Err(e) => self.error(format!("Export analysis: {e}")),
+            },
+            Choice::SaveProject(proj) => match proj.save(&first) {
+                Ok(()) => {
+                    self.toast(format!("Saved {}", first.display()));
+                    if self.open_path.as_ref() == Some(&proj.input) {
+                        self.project_path = Some(first);
+                    }
+                }
+                Err(e) => self.error(format!("Saving project: {e}")),
+            },
+            Choice::LoadProject => self.load_project(first),
+            Choice::Room => self.load_room(first),
         }
     }
 
@@ -445,17 +577,22 @@ impl App {
 
     // ── Track ───────────────────────────────────────────────────────────────────
 
-    pub fn open_dialog(&mut self) {
-        let mut d = rfd::FileDialog::new().add_filter(
-            "Audio",
-            &["flac", "wav", "mp3", "ogg", "opus", "m4a", "aac", "aiff", "aif", "alac", "wv", "ape"],
-        );
-        d = d.set_directory(self.settings.last_dir.clone().filter(|p| p.is_dir()).unwrap_or_else(default_music_dir));
-        if let Some(p) = d.pick_file() {
-            self.open(p);
-        }
+    fn song_dialog(&mut self, what: Choice) {
+        let dir = self.settings.last_dir.clone().filter(|p| p.is_dir()).unwrap_or_else(default_music_dir);
+        self.choose(what, move || rfd::FileDialog::new().add_filter("Audio", AUDIO_EXT).set_directory(dir).pick_files());
     }
 
+    /// Choose one song, or several to atmosify alike.
+    pub fn open_dialog(&mut self) {
+        self.song_dialog(Choice::Open);
+    }
+
+    /// Choose more songs for the current selection.
+    pub fn add_dialog(&mut self) {
+        self.song_dialog(Choice::Add);
+    }
+
+    /// Open a song (or project), replacing the selection.
     pub fn open(&mut self, path: PathBuf) {
         if path.extension().is_some_and(|e| e == "toml") && path.to_string_lossy().ends_with(".atmosify.toml") {
             return self.load_project(path);
@@ -464,18 +601,85 @@ impl App {
         self.edits.overrides = Default::default();
         self.edits.analysis = None;
         self.layer_sel = None;
+        self.picks.clear();
+        self.select(vec![path.clone()]);
         self.open_audio(path);
     }
 
-    fn open_audio(&mut self, path: PathBuf) {
-        if let Some(p) = &self.load_progress {
+    /// Select these songs (folders: the songs in them), replacing the selection; the first one
+    /// opens for the preview.
+    pub fn open_many(&mut self, paths: Vec<PathBuf>) {
+        if let [p] = paths.as_slice()
+            && !p.is_dir()
+        {
+            return self.open(p.clone());
+        }
+        let songs = expand_songs(&paths);
+        let Some(first) = songs.first().cloned() else { return self.error("No songs in there") };
+        self.open(first);
+        self.select(songs);
+    }
+
+    /// Add songs to the selection. One that was already queued on its own makes way.
+    pub fn add_songs(&mut self, paths: Vec<PathBuf>) {
+        self.picks.retain(|p| !p.queued);
+        if self.picks.is_empty() {
+            return self.open_many(paths);
+        }
+        let songs = expand_songs(&paths);
+        self.select(songs);
+    }
+
+    /// Add to the selection (once each) and read their tags and lengths in the background.
+    fn select(&mut self, songs: Vec<PathBuf>) {
+        let mut new = vec![];
+        for path in songs {
+            if !self.picks.iter().any(|p| p.path == path) {
+                self.picks.push(Pick { path: path.clone(), info: None, queued: false });
+                new.push(path);
+            }
+        }
+        self.worker.probe(new);
+    }
+
+    /// Preview another song of the selection. The knobs and per-layer edits stay (they apply to
+    /// the whole selection); a structure edited on the timeline belongs to its song.
+    pub fn preview_pick(&mut self, path: PathBuf) {
+        if self.open_path.as_ref() != Some(&path) {
+            self.edits.analysis = None;
+            self.open_audio(path);
+        }
+    }
+
+    pub fn remove_pick(&mut self, path: &Path) {
+        self.picks.retain(|p| p.path != path);
+        if self.open_path.as_deref() == Some(path) {
+            match self.picks.iter().find(|p| p.failed().is_none()).map(|p| p.path.clone()) {
+                Some(next) => self.preview_pick(next),
+                None => self.close_song(),
+            }
+        }
+    }
+
+    /// Drop the selection and close the open song.
+    pub fn clear_picks(&mut self) {
+        self.picks.clear();
+        self.close_song();
+    }
+
+    fn close_song(&mut self) {
+        if let Some(p) = self.load_progress.take() {
             p.cancel();
         }
-        self.settings.last_dir = path.parent().map(|p| p.to_path_buf());
+        if let Some(p) = self.render_progress.take() {
+            p.cancel();
+        }
         self.stop_playback();
+        // Results still on their way belong to the song that was closed.
         self.load_gen += 1;
-        let progress = Progress::new();
-        self.load_progress = Some(progress.clone());
+        self.render_gen += 1;
+        self.sep_gen += 1;
+        self.open_path = None;
         self.track = None;
         self.render = None;
         self.bufs = None;
@@ -483,9 +687,19 @@ impl App {
         self.cursor_s = 0.0;
         self.loop_region = None;
         self.section_sel = None;
-        self.pending_export = false;
+        self.edits.analysis = None;
         self.cancel_separation();
         self.sep = SepStatus::Off;
+    }
+
+    fn open_audio(&mut self, path: PathBuf) {
+        let analysis = self.edits.analysis.take();
+        self.close_song();
+        self.edits.analysis = analysis;
+        self.settings.last_dir = path.parent().map(|p| p.to_path_buf());
+        let progress = Progress::new();
+        self.load_progress = Some(progress.clone());
+        self.open_path = Some(path.clone());
         self.worker.load(self.load_gen, path, progress);
     }
 
@@ -598,9 +812,16 @@ impl App {
     }
 
     pub fn import_analysis_dialog(&mut self) {
+        let Some(track) = &self.track else { return };
+        let song = track.path.clone();
+        self.choose(Choice::ImportAnalysis(song), || {
+            rfd::FileDialog::new().add_filter("Analysis (JSON, Audacity labels)", &["json", "txt", "lab"]).pick_file().map(|p| vec![p])
+        });
+    }
+
+    fn import_analysis(&mut self, path: &Path) {
         let Some(track) = self.track.clone() else { return };
-        let Some(path) = rfd::FileDialog::new().add_filter("Analysis (JSON, Audacity labels)", &["json", "txt", "lab"]).pick_file() else { return };
-        match atmosify_engine::analysis::import::import(&path, track.audio.duration_s()) {
+        match atmosify_engine::analysis::import::import(path, track.audio.duration_s()) {
             Ok(imp) => {
                 let fmt = imp.format;
                 let a = imp.apply(&track.analysis());
@@ -617,17 +838,10 @@ impl App {
     pub fn export_analysis_dialog(&mut self) {
         let (Some(track), Some(a)) = (self.track.clone(), self.analysis()) else { return };
         let stem = track.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let Some(path) = rfd::FileDialog::new()
-            .set_directory(track.path.parent().unwrap_or(std::path::Path::new(".")))
-            .set_file_name(format!("{stem}.analysis.json"))
-            .save_file()
-        else {
-            return;
-        };
-        match serde_json::to_string_pretty(&*a).map_err(std::io::Error::other).and_then(|t| std::fs::write(&path, t)) {
-            Ok(()) => self.toast(format!("Saved {}", path.display())),
-            Err(e) => self.error(format!("Export analysis: {e}")),
-        }
+        let dir = track.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        self.choose(Choice::ExportAnalysis(a), move || {
+            rfd::FileDialog::new().set_directory(dir).set_file_name(format!("{stem}.analysis.json")).save_file().map(|p| vec![p])
+        });
     }
 
     // ── Presets & knobs ─────────────────────────────────────────────────────────
@@ -1059,15 +1273,26 @@ impl App {
         self.export_targets().iter().filter(|t| atmos::is_target(t)).count()
     }
 
-    /// The export waits for the stems the knobs ask for (else it would render DSP-only).
-    pub fn waiting_for_stems(&self) -> bool {
-        self.pending_export && matches!(self.sep, SepStatus::Running(..))
+    /// The selected songs that can be rendered.
+    pub fn songs(&self) -> impl Iterator<Item = &Pick> {
+        self.picks.iter().filter(|p| p.failed().is_none())
     }
 
-    /// Estimated MediaConvert cost of the selected Atmos targets for the loaded song.
+    /// Tags and lengths are still being read.
+    pub fn probing(&self) -> bool {
+        self.picks.iter().any(|p| p.info.is_none())
+    }
+
+    /// Length of the selected songs together.
+    pub fn selected_s(&self) -> f64 {
+        self.songs().filter_map(|p| p.song()).map(|s| s.duration_s).sum()
+    }
+
+    /// Estimated MediaConvert cost of the selected Atmos targets for the selected songs.
     pub fn atmos_estimate(&self) -> Option<f64> {
         let cfg = self.atmos.as_ref()?;
-        Some(cfg.estimate_usd(self.duration_s()) * self.atmos_targets() as f64)
+        let usd: f64 = self.songs().filter_map(|p| p.song()).map(|s| cfg.estimate_usd(s.duration_s)).sum();
+        Some(usd * self.atmos_targets() as f64)
     }
 
     /// Render button: real-Atmos targets are billed to the user's AWS account, so ask first.
@@ -1089,25 +1314,72 @@ impl App {
         self.submit_export();
     }
 
-    /// Confirmed: export now, or as soon as the stems are ready.
+    /// Confirmed: queue the selected songs with the settings as they are now. They render in the
+    /// queue shared with the Store, in order, while the Studio stays free for the next ones.
     pub fn submit_export(&mut self) {
-        if self.track.is_none() {
+        let targets = self.export_targets();
+        if targets.is_empty() {
+            return self.error("Pick at least one export target");
+        }
+        let simple = self.settings.mode == Mode::Simple;
+        let studio = Studio {
+            targets,
+            flac: simple || self.settings.export_flac,
+            bits: if simple { 24 } else { self.settings.export_bits },
+            out_dir: self.export_dir(),
+            room: self.room.clone(),
+            preset: if simple && !self.is_custom() { self.character_name() } else { self.preset_name() },
+            params: self.params.clone(),
+            engine: self.engine,
+            layers: self.edits.overrides.clone(),
+            accents: self.edits.accents.clone(),
+            analysis: None,
+            device: self.settings.sep_device,
+        };
+        let make = self.settings.simple_output.make();
+        let songs: Vec<StudioSong> = self
+            .songs()
+            .filter_map(|p| Some((p, p.song()?)))
+            .map(|(p, s)| {
+                let mut studio = studio.clone();
+                // The timeline's edits are the open song's alone.
+                if self.open_path.as_ref() == Some(&p.path) {
+                    studio.analysis = self.edits.analysis.as_deref().cloned();
+                }
+                StudioSong { path: p.path.clone(), name: s.name.clone(), make, slider: self.character, studio }
+            })
+            .collect();
+        if songs.is_empty() {
             return;
         }
-        self.pending_export = true;
-        if !matches!(self.sep, SepStatus::Running(..)) {
-            self.pending_export = false;
-            if self.params.b("use_stems") && matches!(self.sep, SepStatus::Failed(_)) {
-                self.error("Stem separation failed: exporting the DSP-only render (Retry the stems first for the full one)");
-            }
-            self.start_export();
+        self.exported.clear();
+        self.outbox.extend(songs);
+    }
+
+    /// The songs are in the queue. A single song stays open (to try another setting); after a
+    /// batch the Studio is ready for the next songs.
+    pub fn queued(&mut self, sent: usize, added: usize) {
+        self.toast(match (sent, added) {
+            (_, 0) => "Already in the queue with these settings".to_string(),
+            (1, _) => "Added to the queue".to_string(),
+            (s, a) if a < s => format!("{a} songs added to the queue ({} already in it)", s - a),
+            (_, a) => format!("{a} songs added to the queue"),
+        });
+        if self.picks.len() > 1 {
+            self.clear_picks();
+        } else {
+            self.picks.iter_mut().for_each(|p| p.queued = true);
         }
     }
 
-    pub fn cancel_export(&mut self) {
-        self.pending_export = false;
-        if let Some(p) = &self.export_progress {
-            p.cancel();
+    /// A queued render finished: the open song shows its files.
+    pub fn render_done(&mut self, job: &Job) {
+        if job.outputs.is_empty() {
+            return;
+        }
+        self.toast(format!("✓ {}", job.name));
+        if self.open_path.as_ref() == Some(&job.path) {
+            self.exported = job.outputs.clone();
         }
     }
 
@@ -1119,40 +1391,11 @@ impl App {
         }
     }
 
-    pub fn start_export(&mut self) {
-        let Some(track) = self.track.clone() else { return };
-        let simple = self.settings.mode == Mode::Simple;
-        let opts = ExportOptions {
-            targets: self.export_targets(),
-            format: if simple || self.settings.export_flac { FileFormat::Flac } else { FileFormat::Wav },
-            bits: if simple { Bits::S24 } else { Bits::from_u8(self.settings.export_bits) },
-            out_dir: self.export_dir(),
-            room: self.room.clone(),
-            preset_name: if simple && !self.is_custom() { self.character_name() } else { self.preset_name() },
-            edits: self.edits.clone(),
-            atmos: self.atmos.clone(),
-        };
-        if opts.targets.is_empty() {
-            return self.error("Pick at least one export target");
-        }
-        let progress = Progress::new();
-        self.export_progress = Some(progress.clone());
-        self.exported.clear();
-        self.worker.export(track, self.params.clone(), self.engine, opts, progress);
-    }
-
     // ── Project ─────────────────────────────────────────────────────────────────
 
     pub fn save_project(&mut self) {
         let Some(t) = &self.track else { return };
         let default = Project::path_for(&t.path);
-        let Some(path) = rfd::FileDialog::new()
-            .set_directory(default.parent().unwrap_or(std::path::Path::new(".")))
-            .set_file_name(default.file_name().unwrap_or_default().to_string_lossy())
-            .save_file()
-        else {
-            return;
-        };
         let proj = Project {
             input: t.path.clone(),
             input_hash: t.hash.clone(),
@@ -1169,19 +1412,13 @@ impl App {
             accents: (self.edits.accents != atmosify_core::accents::builtin()).then(|| self.edits.accents.clone()),
             analysis: self.edits.analysis.as_deref().cloned(),
         };
-        match proj.save(&path) {
-            Ok(()) => {
-                self.project_path = Some(path.clone());
-                self.toast(format!("Saved {}", path.display()));
-            }
-            Err(e) => self.error(format!("Saving project: {e}")),
-        }
+        let dir = default.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let name = default.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.choose(Choice::SaveProject(Box::new(proj)), move || rfd::FileDialog::new().set_directory(dir).set_file_name(name).save_file().map(|p| vec![p]));
     }
 
     pub fn load_project_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Atmosify project", &["toml"]).pick_file() {
-            self.load_project(p);
-        }
+        self.choose(Choice::LoadProject, || rfd::FileDialog::new().add_filter("Atmosify project", &["toml"]).pick_file().map(|p| vec![p]));
     }
 
     fn load_project(&mut self, path: PathBuf) {
@@ -1199,6 +1436,8 @@ impl App {
                 self.edits.accents = proj.accents.clone().unwrap_or_else(atmosify_core::accents::builtin);
                 self.edits.analysis = proj.analysis.clone().map(Arc::new);
                 self.layer_sel = None;
+                self.picks.clear();
+                self.select(vec![input.clone()]);
                 self.open_audio(input);
             }
             Err(e) => self.error(format!("Loading project: {e}")),
@@ -1206,17 +1445,19 @@ impl App {
     }
 
     pub fn load_room_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Room profile", &["toml"]).pick_file() {
-            match RoomProfile::load(&p) {
-                Ok(r) => {
-                    self.room = r;
-                    self.settings.room_path = Some(p);
-                    self.stop_playback();
-                    self.bufs = None;
-                    self.mark_dirty();
-                }
-                Err(e) => self.error(format!("Room profile: {e}")),
+        self.choose(Choice::Room, || rfd::FileDialog::new().add_filter("Room profile", &["toml"]).pick_file().map(|p| vec![p]));
+    }
+
+    fn load_room(&mut self, p: PathBuf) {
+        match RoomProfile::load(&p) {
+            Ok(r) => {
+                self.room = r;
+                self.settings.room_path = Some(p);
+                self.stop_playback();
+                self.bufs = None;
+                self.mark_dirty();
             }
+            Err(e) => self.error(format!("Room profile: {e}")),
         }
     }
 
@@ -1231,6 +1472,9 @@ impl App {
     // ── Per-frame logic ─────────────────────────────────────────────────────────
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        if let Some((what, paths)) = self.picker.poll() {
+            self.chosen(what, paths);
+        }
         while let Ok(msg) = self.worker.rx.try_recv() {
             match msg {
                 Msg::Loaded { seq, result } if seq == self.load_gen => {
@@ -1243,7 +1487,13 @@ impl App {
                             self.ensure_stems();
                         }
                         Err(e) if e == "cancelled" => {}
-                        Err(e) => self.error(format!("Opening: {e}")),
+                        Err(e) => {
+                            self.error(format!("Opening: {e}"));
+                            if self.picks.len() <= 1 {
+                                self.picks.clear();
+                            }
+                            self.open_path = None;
+                        }
                     }
                 }
                 Msg::Rendered { seq, result } if seq == self.render_gen => {
@@ -1297,27 +1547,16 @@ impl App {
                         self.error(format!("Bitstream: {e}"));
                     }
                 }
-                Msg::Exported(res) => {
-                    self.export_progress = None;
-                    match res {
-                        Ok(files) => {
-                            self.toast(format!("Exported {} file(s)", files.len()));
-                            self.exported = files;
-                        }
-                        Err(e) if e == "cancelled" => {}
-                        Err(e) => self.error(format!("Export: {e}")),
+                Msg::Probed(path, info) => {
+                    if let (Err(e), true) = (&info, self.picks.len() > 1) {
+                        self.error(format!("{}: {e}", path.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                    if let Some(p) = self.picks.iter_mut().find(|p| p.path == path) {
+                        p.info = Some(info);
                     }
                 }
                 _ => {}
             }
-        }
-        // The stems the export waits for have arrived (or failed: then it renders DSP-only).
-        if self.pending_export && !matches!(self.sep, SepStatus::Running(..)) && self.export_progress.is_none() {
-            self.pending_export = false;
-            if let SepStatus::Failed(e) = &self.sep {
-                self.error(format!("Stems failed ({e}): exporting the DSP-only render"));
-            }
-            self.start_export();
         }
         self.hdmi_handoff(ctx);
         // Debounced re-render after knob edits. Without a song there's nothing to render (loading
@@ -1351,7 +1590,6 @@ impl App {
         }
         if self.load_progress.is_some()
             || self.render_progress.is_some()
-            || self.export_progress.is_some()
             || self.bitstream.is_some()
             || matches!(self.sep, SepStatus::Running(..))
         {
@@ -1411,13 +1649,34 @@ impl App {
             self.dialogs.snapshot = true;
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if let Some(path) = dropped.into_iter().next() {
-            self.open(path);
+        // A drop joins a selection of several songs; otherwise it replaces what's open.
+        if !dropped.is_empty() {
+            if self.picks.len() > 1 { self.add_songs(dropped) } else { self.open_many(dropped) }
         }
     }
 
     pub fn save_settings(&self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod song_tests {
+    use super::expand_songs;
+
+    #[test]
+    fn folders_give_their_songs_in_order() {
+        let d = std::env::temp_dir().join(format!("atmosify-gui-songs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("CD2")).unwrap();
+        for f in ["02 b.FLAC", "01 a.flac", "cover.jpg", ".hidden.flac", "CD2/01 c.wav"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink(&d, d.join("CD2/loop")).unwrap();
+        let got = expand_songs(&[d.clone(), d.join("cover.jpg"), "/x/z.mp3".into()]);
+        let want: Vec<std::path::PathBuf> = vec![d.join("01 a.flac"), d.join("02 b.FLAC"), d.join("CD2/01 c.wav"), "/x/z.mp3".into()];
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

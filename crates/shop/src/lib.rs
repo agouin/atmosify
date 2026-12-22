@@ -42,9 +42,13 @@ pub enum Event {
     Queued { id: u64, name: String },
     /// A render moved to a new stage (`Separating stems`, `Encoding Atmos (AWS)` …).
     Stage { id: u64, name: String, stage: String, fraction: f32 },
+    /// How far the current stage is.
+    Progress { id: u64, fraction: f32 },
     Rendered { id: u64, name: String, outputs: Vec<PathBuf>, note: String },
     Held { id: u64, name: String, reason: String },
     Failed { id: u64, name: String, error: String },
+    /// Taken off the queue while it was rendering.
+    Cancelled { id: u64, name: String },
     /// Couldn't import a download (I/O and the like); it will not be retried automatically.
     Error { path: PathBuf, error: String },
 }
@@ -86,6 +90,15 @@ impl Shop {
         let id = queue::enqueue_with(&self.home, e, recipe)?;
         log(&Event::Queued { id, name: e.tags.display().unwrap_or_else(|| e.origin.clone()) });
         Ok(id)
+    }
+
+    /// Queue the Studio's songs behind whatever is waiting; returns how many were new.
+    pub fn enqueue_studio(&self, songs: Vec<queue::StudioSong>, log: &Log) -> Result<usize> {
+        let added = queue::enqueue_studio(&self.home, songs)?;
+        for (id, name) in &added {
+            log(&Event::Queued { id: *id, name: name.clone() });
+        }
+        Ok(added.len())
     }
 
     /// `default`: the recipe for arrivals no Want claims (`None`: file them only). Wants always
@@ -229,15 +242,23 @@ fn render_queue(home: &Home, cfg: &ShopConfig, stop: &Arc<AtomicBool>, idle: &At
         let watch_done = Arc::new(AtomicBool::new(false));
         let monitor = {
             let (p, done, stop, log, id, name) = (progress.clone(), watch_done.clone(), stop.clone(), log.clone(), job.id, job.name.clone());
+            let home = home.clone();
             std::thread::spawn(move || {
                 let mut last = String::new();
+                let mut last_f = 0.0f32;
+                let mut ticks = 0u32;
                 while !done.load(Ordering::Relaxed) {
                     let (stage, f) = p.get();
                     if stage != last && !stage.is_empty() {
                         log(&Event::Stage { id, name: name.clone(), stage: stage.clone(), fraction: f });
                         last = stage;
+                        last_f = f;
+                    } else if (f - last_f).abs() >= 0.01 {
+                        log(&Event::Progress { id, fraction: f });
+                        last_f = f;
                     }
-                    if stop.load(Ordering::Relaxed) {
+                    ticks += 1;
+                    if stop.load(Ordering::Relaxed) || (ticks.is_multiple_of(4) && queue::cancel_requested(&home, id)) {
                         p.cancel();
                     }
                     std::thread::sleep(Duration::from_millis(250));
@@ -251,7 +272,8 @@ fn render_queue(home: &Home, cfg: &ShopConfig, stop: &Arc<AtomicBool>, idle: &At
             Ok(Rendered::Done { outputs, note }) => {
                 log(&Event::Rendered { id: job.id, name: job.name.clone(), outputs: outputs.clone(), note: note.clone() });
                 if !outputs.is_empty() {
-                    notify(cfg.notify, &format!("Ready: {}", job.name), &format!("{note}\nIn the Player ({})", config::tilde(&cfg.renders_dir)));
+                    let dir = outputs[0].parent().unwrap_or(&cfg.renders_dir);
+                    notify(cfg.notify, &format!("Ready: {}", job.name), &format!("{note}\nIn {}", config::tilde(dir)));
                 }
                 (JobState::Done, outputs, note)
             }
@@ -259,6 +281,13 @@ fn render_queue(home: &Home, cfg: &ShopConfig, stop: &Arc<AtomicBool>, idle: &At
                 log(&Event::Held { id: job.id, name: job.name.clone(), reason: reason.clone() });
                 notify(cfg.notify, &format!("Waiting: {}", job.name), &reason);
                 (JobState::Held, vec![], reason)
+            }
+            Err(_) if progress.cancelled() && queue::cancel_requested(home, job.id) => {
+                if let Err(e) = queue::remove(home, job.id) {
+                    tracing::error!("render queue: {e:#}");
+                }
+                log(&Event::Cancelled { id: job.id, name: job.name.clone() });
+                continue;
             }
             Err(e) if progress.cancelled() => {
                 // Stopped mid-render: back to the queue for the next run.

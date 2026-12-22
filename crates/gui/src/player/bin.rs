@@ -6,6 +6,9 @@
 #[path = "../theme.rs"]
 mod theme;
 
+#[path = "../picker.rs"]
+mod picker;
+
 #[allow(dead_code)]
 #[path = "mod.rs"]
 mod player;

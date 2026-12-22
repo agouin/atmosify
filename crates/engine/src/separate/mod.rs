@@ -219,7 +219,7 @@ fn cache_path(hash: &str, plan: &SepPlan, model: &InstalledModel) -> Option<Path
 }
 
 fn write_stem(path: &Path, s: &Stereo) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = ingest::unique_tmp(path);
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     f.write_all(STEM_MAGIC)?;
     f.write_all(&s.rate.to_le_bytes())?;
@@ -262,8 +262,26 @@ pub fn cached(hash: &str, plan: &SepPlan) -> Option<StemSet> {
     Some(StemSet { model: model.id.clone(), plan: plan.clone(), rate: model.rate(), names: model.sources.clone(), stems, device: "cache".into(), seconds: 0.0 })
 }
 
+/// One separation at a time in this process: the Studio's preview and the render queue would
+/// otherwise fight over the GPU, or separate the same song twice.
+static SEPARATING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// The stage shown while another song is being separated.
+pub const WAITING: &str = "Waiting for another separation";
+
 /// Separate the song at `path` (decoded at the model's rate, cached), or load cached stems.
 pub fn separate_cached(path: &Path, hash: &str, duration_s: f64, plan: &SepPlan, device: Device, progress: &Progress) -> Result<StemSet> {
+    if let Some(s) = cached(hash, plan) {
+        return Ok(s);
+    }
+    progress.stage(WAITING);
+    let _turn = loop {
+        if let Some(g) = SEPARATING.try_lock_for(std::time::Duration::from_millis(100)) {
+            break g;
+        }
+        progress.check()?;
+    };
+    // The one we waited for may have been this song.
     if let Some(s) = cached(hash, plan) {
         return Ok(s);
     }

@@ -140,13 +140,24 @@ The full design, from the decomposition tree to the Director's rules, is in
 </p>
 
 1. **Simple mode** is the default. The **Atmosify folder** at the top is where renders go
-   (`~/Music/atmosify` by default; click to change it). Drop a song on the window or click to pick
-   one, and move the **Faithful ↔ Wow** slider. *Preview* plays it live on the AVR, re-rendered as
+   (`~/Music/atmosify` by default; click to change it). Drop songs (or a folder) on the window or click to pick
+   one or many, and move the **Faithful ↔ Wow** slider. *Preview* plays it live on the AVR, re-rendered as
    you move the slider; *Original / Atmosified* is the A/B.
 2. Choose what to **Make**: *Dolby Atmos (AWS)* (the default: ≈ $0.01 per minute of audio, shown on
-   the button), *5.1.2-RH lossless* (FLAC, free and local), or *Both*. Press **✦ Atmosify**. If the
-   stems are still separating it waits for them, then renders into the Atmosify folder.
+   the button), *5.1.2-RH lossless* (FLAC, free and local), or *Both*. Press **✦ Atmosify**: every selected
+   song joins the **queue** with the settings as they are now, and the Studio is ready for the next
+   songs straight away.
 3. The render shows up in the **▶ Library**; ▶ Play under a finished render opens it there.
+
+**Several songs at once.** Select them together or use *➕ Add songs…*; click one in the list to
+preview it, ✕ leaves it out. All of them get the same treatment: slider, *Make*, and any Advanced
+knobs and per-layer edits (a structure edited on the timeline applies to its own song only).
+
+**The queue** is shared by the Studio, the Store and the Downloads inbox: one song at a time, first
+in, first out. *Queue* at the top right shows it from any tab (the Store's page hides while it's open).
+Finished songs stay listed for 12 hours, the latest ten. Changing the slider later doesn't touch what's already queued. A waiting song can be
+taken off, a running one cancelled, and a failed one retried (at the end of the queue). It survives
+quitting the app.
 
 **Advanced ▸** (top right) is the full editor in the screenshot up top: every knob, the timeline,
 per-layer edits, all export formats. It shares everything with Simple mode; changes there show as
@@ -176,7 +187,7 @@ per-layer edits, all export formats. It shares everything with Simple mode; chan
 
 While the app is open it also files and atmosifies lossless downloads that land in `~/Downloads`
 (from any store or browser), and renders what's queued. Quitting mid-render asks first; the render
-runs again next time. Real Atmos renders stop at `aws_monthly_cap_usd` (default $5/month) and wait
+runs again next time. Real Atmos renders (the Studio's too) stop at `aws_monthly_cap_usd` (default $5/month) and wait
 for *Render anyway*.
 
 The panel is an X11 window inside the app's, so the app runs through **XWayland** (crisp with
@@ -721,7 +732,8 @@ Set up the state first with:
 - `ATMOSIFY_SHOT_DIALOG=settings|qa|snapshot|models|atmos`, `ATMOSIFY_SHOT_LAYER=vocals`,
   `ATMOSIFY_SHOT_OPEN=per-layer`, `ATMOSIFY_SHOT_SECTION=3`, `ATMOSIFY_SHOT_SEEK=70`
 - `ATMOSIFY_SHOT_FOLDER=/dir`, `ATMOSIFY_SHOT_OUTPUT=pcm|atmos|both`, `ATMOSIFY_SHOT_EXPORT=1`
-  (press Atmosify and capture when it's done)
+  (press Atmosify and capture when the queue is done; `ATMOSIFY_SHOT_QUEUED=1`: while it renders).
+  Set `ATMOSIFY_SHOP_HOME` too: this uses the real queue and inbox otherwise
 
 The Library has the same hook (`atmosify-player`): `ATMOSIFY_SHOT_WAIT_NEW=1` captures once a new
 render lands, for the GUI → Library flow; also `ATMOSIFY_SHOT_NEW=1`, `ATMOSIFY_SHOT_SELECT=1`,

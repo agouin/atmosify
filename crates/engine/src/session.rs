@@ -209,13 +209,7 @@ impl Track {
     }
 
     pub fn display_name(&self) -> String {
-        match (&self.probe.artist, &self.probe.title) {
-            // Some taggers put the artist in the title too: no "A - A - Title".
-            (Some(a), Some(t)) if t.starts_with(&format!("{a} - ")) => t.clone(),
-            (Some(a), Some(t)) => format!("{a} - {t}"),
-            (None, Some(t)) => t.clone(),
-            _ => self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-        }
+        self.probe.display_name(&self.path)
     }
 
     pub fn rate(&self) -> u32 {

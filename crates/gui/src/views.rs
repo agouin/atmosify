@@ -16,8 +16,11 @@ use crate::theme;
 
 pub fn top_bar(ui: &mut Ui, app: &mut App) {
     ui.horizontal(|ui| {
-        if ui.button("📂 Open…").clicked() {
+        if ui.button("📂 Open…").on_hover_text("One song, or several to render alike").clicked() {
             app.open_dialog();
+        }
+        if !app.picks.is_empty() && ui.button("➕").on_hover_text("Add songs, to render them all with these settings").clicked() {
+            app.add_dialog();
         }
         match &app.track {
             Some(t) => {
@@ -750,25 +753,18 @@ pub fn export_panel(ui: &mut Ui, app: &mut App) {
     }
     ui.label(RichText::new(dir).small().color(theme::MUTED));
     ui.add_space(6.0);
-    match app.export_progress.clone() {
-        Some(p) => {
-            let (stage, f) = p.get();
-            ui.add(egui::ProgressBar::new(f).text(stage).desired_width(140.0));
-            if ui.button("Cancel").clicked() {
-                p.cancel();
-            }
-        }
-        None if app.waiting_for_stems() => {
-            ui.label(RichText::new("Waiting for the stems…").small().color(theme::ACCENT)).on_hover_text("The render starts as soon as the separation finishes");
-            if ui.button("Cancel").clicked() {
-                app.cancel_export();
-            }
-        }
-        None => {
-            if ui.add_enabled(app.track.is_some(), egui::Button::new(RichText::new("⏺ Render").strong()).min_size(egui::vec2(120.0, 28.0))).clicked() {
-                app.export();
-            }
-        }
+    let n = app.songs().count();
+    let label = if n > 1 { format!("⏺ Render {n} songs") } else { "⏺ Render".into() };
+    if ui
+        .add_enabled(n > 0 && !app.probing(), egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(120.0, 28.0)))
+        .on_hover_text("Adds to the queue (top right), shared with the Store. Keep working; it renders in order.")
+        .clicked()
+    {
+        app.export();
+    }
+    if app.picks.len() > 1 {
+        ui.label(RichText::new(format!("{} songs", app.picks.len())).strong()).on_hover_text("All rendered with these settings");
+        egui::ScrollArea::vertical().id_salt("export-songs").max_height(160.0).min_scrolled_height(160.0).show(ui, |ui| crate::simple::song_list(ui, app, true));
     }
     let mut play = None;
     for f in &app.exported {
@@ -953,13 +949,15 @@ pub fn dialogs(ctx: &egui::Context, app: &mut App) {
         let mut open = true;
         let mut submit = false;
         egui::Window::new("Real Atmos via AWS").collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
-            let jobs = app.atmos_targets();
+            let songs = app.songs().count();
+            let jobs = app.atmos_targets() * songs;
             let usd = app.atmos_estimate().unwrap_or(0.0);
             let bucket = app.atmos.as_ref().map(|c| c.bucket.clone()).unwrap_or_default();
             ui.label(format!(
-                "{jobs} MediaConvert job{} · {} of audio · ≈ ${usd:.3}",
+                "{songs} song{} · {jobs} MediaConvert job{} · {} of audio · ≈ ${usd:.3}",
+                if songs == 1 { "" } else { "s" },
                 if jobs == 1 { "" } else { "s" },
-                fmt_time(app.duration_s())
+                fmt_time(app.selected_s())
             ));
             ui.label(RichText::new(format!(
                 "The {} feed is uploaded to your private bucket s3://{bucket}, encoded by Dolby's licensed encoder in \
@@ -979,7 +977,7 @@ pub fn dialogs(ctx: &egui::Context, app: &mut App) {
             );
             ui.checkbox(&mut app.settings.atmos_skip_confirm, "Don't ask again (the estimate stays on the Atmosify button)");
             ui.horizontal(|ui| {
-                submit = ui.add_enabled(app.track.is_some(), egui::Button::new(RichText::new("Submit").strong())).clicked();
+                submit = ui.add_enabled(app.songs().next().is_some(), egui::Button::new(RichText::new("Submit").strong())).clicked();
             });
         });
         if submit {
