@@ -38,6 +38,17 @@ impl Probe {
         self.codec.starts_with("pcm_") || LOSSLESS.contains(&self.codec.as_str())
     }
 
+    /// `Artist - Title` from the tags, else the file name.
+    pub fn display_name(&self, path: &Path) -> String {
+        match (&self.artist, &self.title) {
+            // Some taggers put the artist in the title too: no "A - A - Title".
+            (Some(a), Some(t)) if t.starts_with(&format!("{a} - ")) => t.clone(),
+            (Some(a), Some(t)) => format!("{a} - {t}"),
+            (None, Some(t)) => t.clone(),
+            _ => path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        }
+    }
+
     /// One-line summary for the GUI header: `FLAC 44.1k/24 · 3:58`.
     pub fn summary(&self) -> String {
         let rate = if self.sample_rate.is_multiple_of(1000) {
@@ -243,6 +254,14 @@ pub fn config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "atmosify").map(|d| d.config_dir().to_path_buf())
 }
 
+/// A temp file name next to `path` that no other writer uses: the Studio and the render queue may
+/// cache the same song at the same time.
+pub(crate) fn unique_tmp(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    path.with_extension(format!("{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+}
+
 const CACHE_MAGIC: &[u8; 8] = b"ATMDEC01";
 
 /// Decode `path` to stereo at `rate`, using/creating the decode cache.
@@ -262,7 +281,7 @@ pub fn load_stereo(path: &Path, hash: &str, rate: u32, duration_s: f64, progress
     if let Some(c) = &cache {
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(c.parent().unwrap())?;
-            let tmp = c.with_extension("tmp");
+            let tmp = unique_tmp(c);
             let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             f.write_all(CACHE_MAGIC)?;
             f.write_all(&rate.to_le_bytes())?;

@@ -1,4 +1,4 @@
-//! Background jobs (load, render, export) on their own threads, reporting back over a channel.
+//! Background jobs (load, render, separate) on their own threads, reporting back over a channel.
 //! The UI thread never blocks on audio work.
 
 use std::path::PathBuf;
@@ -7,12 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use atmosify_core::{EngineKind, Layout, ParamValues, RoomProfile, Scene};
 use atmosify_engine::bitstream::{self, StreamInfo};
-use atmosify_engine::export::{self, ExportOptions};
 use atmosify_engine::playback::PlayBuf;
 use atmosify_engine::separate::{Device, SepPlan};
 use atmosify_engine::session::{self, RenderReport};
 use atmosify_engine::stems::StemData;
-use atmosify_engine::{Progress, SceneEdits, Target, Track};
+use atmosify_engine::{Progress, SceneEdits, Target, Track, ingest};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 /// A finished render, without its planar audio (moved into the play buffers).
@@ -33,11 +32,20 @@ pub struct RenderDone {
     pub b: Arc<PlayBuf>,
 }
 
+/// A selected song, before (or without) opening it.
+pub struct SongInfo {
+    /// `Artist - Title`, as its render will be named.
+    pub name: String,
+    pub summary: String,
+    pub duration_s: f64,
+    pub lossless: bool,
+}
+
 pub enum Msg {
     Loaded { seq: u64, result: Result<Arc<Track>, String> },
     Rendered { seq: u64, result: Result<RenderDone, String> },
     Separated { seq: u64, result: Result<Arc<StemData>, String> },
-    Exported(Result<Vec<PathBuf>, String>),
+    Probed(PathBuf, Result<SongInfo, String>),
     /// A bitstream (Atmos .mp4 → AVR) ended or failed.
     Bitstreamed(Result<(), String>),
 }
@@ -115,12 +123,22 @@ impl Worker {
         });
     }
 
-    pub fn export(&self, track: Arc<Track>, params: ParamValues, engine: EngineKind, opts: ExportOptions, progress: Arc<Progress>) {
+    /// Read songs' tags and lengths, reporting each as it's done.
+    pub fn probe(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let result = export::export(&track, &params, engine, &opts, &progress).map_err(err_text);
-            let _ = tx.send(Msg::Exported(result));
-            ctx.request_repaint();
+            for path in paths {
+                let info = ingest::probe(&path)
+                    // ffprobe goes by the extension: a broken file has a codec but no format.
+                    .and_then(|p| if p.sample_rate > 0 && p.channels > 0 && p.duration_s > 0.0 { Ok(p) } else { Err(anyhow::anyhow!("not readable audio")) })
+                    .map(|p| SongInfo { name: p.display_name(&path), summary: p.summary(), duration_s: p.duration_s, lossless: p.lossless() })
+                    .map_err(err_text);
+                let _ = tx.send(Msg::Probed(path, info));
+                ctx.request_repaint();
+            }
         });
     }
 }

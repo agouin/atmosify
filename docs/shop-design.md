@@ -229,6 +229,7 @@ For batch Wants, the Buy button opens **one** page per store (the artist or rele
 
 ### 4.8 Render queue
 
+- **Shared with the Studio, first in, first out** (2026-12-21). The Studio's *Atmosify* / *Render* adds its selected songs to this queue, each with a full snapshot of the settings (knobs, per-layer edits, targets, folder, room), so later changes don't touch queued songs. Retried jobs go to the end. The monthly AWS cap counts Studio renders too.
 - **One job at a time**, using the same path as Simple mode's **Atmosify** button: it waits for stems, then renders into `<music_dir>/atmosify/`.
 - **Real Atmos is on by default.** The Buy button shows the estimate (≈ $0.03 per song; ≈ $0.30 for the Bad Computer batch). The unattended encode doesn't ask again, but stops at a **monthly cap** (`aws_monthly_cap_usd = 5.00`, about 160 songs). Past the cap, a Want waits as *needs OK*.
 - **Sidecar:** gains a `source` block in `Provenance` (store, ISRC, MusicBrainz recording, library path). It is additive and optional, so the Player ignores it.

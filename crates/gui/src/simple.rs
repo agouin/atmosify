@@ -8,6 +8,7 @@ use atmosify_engine::ingest::fmt_time;
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 use crate::app::{App, Mode, Output, SepStatus, SimpleOutput};
+use crate::store_tab::StoreTab;
 use crate::theme;
 
 const COLUMN: f32 = 860.0;
@@ -93,7 +94,7 @@ pub fn status_bar(ui: &mut Ui, app: &mut App) {
 
 // ── Body ────────────────────────────────────────────────────────────────────────
 
-pub fn body(ui: &mut Ui, app: &mut App) {
+pub fn body(ui: &mut Ui, app: &mut App, store: &mut StoreTab) {
     egui::ScrollArea::vertical().id_salt("simple-scroll").show(ui, |ui| {
         let w = ui.available_width().min(COLUMN);
         let pad = ((ui.available_width() - w) / 2.0).max(0.0);
@@ -109,6 +110,12 @@ pub fn body(ui: &mut Ui, app: &mut App) {
                 output_card(ui, app);
                 ui.add_space(14.0);
                 action(ui, app);
+                ui.add_space(14.0);
+                card(ui, |ui| {
+                    ui.label(RichText::new("Queue").strong()).on_hover_text("Shared with the Store: one song at a time, first in, first out");
+                    ui.add_space(4.0);
+                    store.queue_ui(ui);
+                });
                 ui.add_space(16.0);
             });
         });
@@ -117,6 +124,25 @@ pub fn body(ui: &mut Ui, app: &mut App) {
 
 fn song_card(ui: &mut Ui, app: &mut App) {
     card(ui, |ui| {
+        if app.picks.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} songs", app.picks.len())).size(19.0).strong());
+                ui.label(muted("all atmosified with the settings below · click one to preview it"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Clear").clicked() {
+                        app.clear_picks();
+                    }
+                    if ui.button("➕ Add songs…").clicked() {
+                        app.add_dialog();
+                    }
+                });
+            });
+            egui::ScrollArea::vertical().id_salt("song-list").max_height(190.0).min_scrolled_height(190.0).show(ui, |ui| song_list(ui, app, false));
+            ui.separator();
+            if app.open_path.is_none() {
+                return;
+            }
+        }
         if let Some(p) = app.load_progress.clone() {
             let (stage, f) = p.get();
             ui.horizontal(|ui| {
@@ -125,6 +151,10 @@ fn song_card(ui: &mut Ui, app: &mut App) {
                     if ui.button("Cancel").clicked() {
                         p.cancel();
                         app.load_progress = None;
+                        app.open_path = None;
+                        if app.picks.len() == 1 {
+                            app.picks.clear();
+                        }
                     }
                 });
             });
@@ -139,8 +169,13 @@ fn song_card(ui: &mut Ui, app: &mut App) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(t.display_name()).size(19.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Change song…").clicked() {
-                    app.open_dialog();
+                if app.picks.len() <= 1 {
+                    if ui.button("Change song…").clicked() {
+                        app.open_dialog();
+                    }
+                    if ui.button("➕ Add songs…").on_hover_text("Atmosify several songs with the same settings").clicked() {
+                        app.add_dialog();
+                    }
                 }
             });
         });
@@ -172,6 +207,55 @@ fn song_card(ui: &mut Ui, app: &mut App) {
     });
 }
 
+/// The selected songs: click one to preview it, ✕ to leave it out. `compact`: names only.
+pub fn song_list(ui: &mut Ui, app: &mut App, compact: bool) {
+    let (mut open, mut remove) = (None, None);
+    for p in &app.picks {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("✕").on_hover_text("Leave this song out").clicked() {
+                    remove = Some(p.path.clone());
+                }
+                if !compact {
+                    match &p.info {
+                        None => {
+                            ui.label(muted("reading…"));
+                        }
+                        Some(Ok(s)) => {
+                            ui.label(RichText::new(&s.summary).small().color(if s.lossless { theme::MUTED } else { theme::WARN }))
+                                .on_hover_text(if s.lossless { "Lossless" } else { "A lossy source: a lossless copy sounds cleaner in 3D" });
+                        }
+                        Some(Err(_)) => {
+                            ui.label(RichText::new("can't be read: skipped").small().color(theme::ERROR));
+                        }
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let name = p.name();
+                    let on = app.open_path.as_ref() == Some(&p.path);
+                    let mut text = RichText::new(&name);
+                    if compact {
+                        text = text.small();
+                    }
+                    if p.failed().is_some() {
+                        text = text.color(theme::ERROR);
+                    }
+                    let r = ui.add_enabled(p.failed().is_none(), egui::Button::selectable(on, text).truncate());
+                    if r.on_hover_text(p.failed().map_or_else(|| format!("Preview {name}"), str::to_string)).clicked() {
+                        open = Some(p.path.clone());
+                    }
+                });
+            });
+        });
+    }
+    if let Some(p) = open {
+        app.preview_pick(p);
+    }
+    if let Some(p) = remove {
+        app.remove_pick(&p);
+    }
+}
+
 fn drop_zone(ui: &mut Ui, app: &mut App) {
     let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 130.0), Sense::click());
@@ -179,11 +263,11 @@ fn drop_zone(ui: &mut Ui, app: &mut App) {
     let c = if hovering || resp.hovered() { theme::ACCENT } else { Color32::from_gray(70) };
     p.rect_filled(rect, 6.0, if hovering { theme::ACCENT_DIM.gamma_multiply(0.5) } else { Color32::from_gray(22) });
     p.rect_stroke(rect, 6.0, Stroke::new(1.5, c), StrokeKind::Inside);
-    p.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, "Drop a song here", FontId::proportional(20.0), Color32::from_gray(220));
+    p.text(rect.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, "Drop songs here", FontId::proportional(20.0), Color32::from_gray(220));
     p.text(
         rect.center() + vec2(0.0, 16.0),
         Align2::CENTER_CENTER,
-        "or click to choose one".to_string(),
+        "one or many, or a folder · or click to choose".to_string(),
         FontId::proportional(13.0),
         theme::MUTED,
     );
@@ -196,7 +280,9 @@ fn stems_status(ui: &mut Ui, app: &mut App) {
     match app.sep.clone() {
         SepStatus::Running(plan, p) => {
             let (stage, f) = p.get();
-            ui.label(RichText::new(format!("Separating stems {:.0}%", f * 100.0)).small().color(theme::ACCENT)).on_hover_text(format!(
+            // One separation at a time: the queue may have the GPU.
+            let text = if stage == atmosify_engine::separate::WAITING { "Stems: waiting for the queue".to_string() } else { format!("Separating stems {:.0}%", f * 100.0) };
+            ui.label(RichText::new(text).small().color(theme::ACCENT)).on_hover_text(format!(
                 "{} · {stage}\n\nVocals, drums, bass and the rest are placed one by one. The preview plays the DSP-only version until they're ready; stems are cached per song.",
                 plan.describe()
             ));
@@ -425,12 +511,13 @@ fn output_card(ui: &mut Ui, app: &mut App) {
         let live = app.room.live_layout().name;
         let out = app.settings.simple_output;
         if out.uses_atmos() {
-            let cost = match (app.track.is_some(), app.atmos.as_ref()) {
-                (true, Some(c)) => format!("≈ ${:.2} for this song", c.estimate_usd(app.duration_s())),
+            let cost = match (app.songs().count(), app.atmos_estimate()) {
+                (1, Some(usd)) => format!("≈ ${usd:.2} for this song"),
+                (n, Some(usd)) if n > 1 => format!("≈ ${usd:.2} for {n} songs"),
                 _ => "≈ $0.01 per minute of audio".into(),
             };
             ui.label(muted(format!(
-                "Dolby Atmos (DD+ JOC, .mp4): a {feed} mix encoded by Dolby's encoder in AWS MediaConvert · {cost}, billed to your AWS account · ~1–2 min. The Library bitstreams it to the AVR."
+                "Dolby Atmos (DD+ JOC, .mp4): a {feed} mix encoded by Dolby's encoder in AWS MediaConvert · {cost}, billed to your AWS account · ~1–2 min a song. The Library bitstreams it to the AVR."
             )));
         }
         if out != SimpleOutput::Atmos {
@@ -447,32 +534,14 @@ fn output_card(ui: &mut Ui, app: &mut App) {
 
 fn action(ui: &mut Ui, app: &mut App) {
     ui.vertical_centered(|ui| {
-        if let Some(p) = app.export_progress.clone() {
-            let (stage, f) = p.get();
-            ui.add(egui::ProgressBar::new(f).text(stage).desired_width(ui.available_width().min(560.0)).animate(true));
-            if ui.button("Cancel").clicked() {
-                app.cancel_export();
-            }
-            return;
-        }
-        if app.waiting_for_stems() {
-            let f = match &app.sep {
-                SepStatus::Running(_, p) => p.get().1,
-                _ => 0.0,
-            };
-            ui.add(egui::ProgressBar::new(f).text(format!("Separating stems first… {:.0}%", f * 100.0)).desired_width(ui.available_width().min(560.0)).animate(true));
-            ui.label(muted("The render starts by itself when the stems are ready."));
-            if ui.button("Cancel").clicked() {
-                app.cancel_export();
-            }
-            return;
-        }
         let out = app.settings.simple_output;
         let atmos_missing = out.uses_atmos() && app.atmos.is_none();
-        let can = app.track.is_some() && !atmos_missing;
-        let mut text = "✦  Atmosify".to_string();
+        let n = app.songs().count();
+        let can = n > 0 && !app.probing() && !atmos_missing;
+        let mut text = if n > 1 { format!("✦  Atmosify {n} songs") } else { "✦  Atmosify".to_string() };
         if out.uses_atmos()
-            && let (Some(_), Some(usd)) = (&app.track, app.atmos_estimate())
+            && n > 0
+            && let Some(usd) = app.atmos_estimate()
         {
             text.push_str(&format!("   ≈ ${usd:.2}"));
         }
@@ -481,12 +550,12 @@ fn action(ui: &mut Ui, app: &mut App) {
             .min_size(vec2(260.0, 46.0))
             .corner_radius(8.0);
         let r = ui.add_enabled(can, b);
-        let r = if app.track.is_none() {
+        let r = if n == 0 {
             r.on_disabled_hover_text("Choose a song first")
         } else if atmos_missing {
             r.on_disabled_hover_text("Real Atmos needs the one-time AWS setup: run `atmosify atmos setup`")
         } else {
-            r.on_hover_text(format!("Render {} into {}", out.label(&app.room), tilde(&app.folder())))
+            r.on_hover_text(format!("Add to the queue: {} into {}", out.label(&app.room), tilde(&app.folder())))
         };
         if r.clicked() {
             app.export();

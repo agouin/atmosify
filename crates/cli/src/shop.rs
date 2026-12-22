@@ -79,6 +79,8 @@ fn log() -> Log {
         }
         Event::Queued { id, name } => eprintln!("  queued #{id} {name}"),
         Event::Stage { id, stage, .. } => eprintln!("  #{id} {stage}…"),
+        Event::Progress { .. } => {}
+        Event::Cancelled { id, name } => eprintln!("✗ #{id} {name}: cancelled"),
         Event::Rendered { id, name, outputs, note } => {
             if outputs.is_empty() {
                 eprintln!("✓ #{id} {name}: {note}");

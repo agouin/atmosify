@@ -6,7 +6,7 @@
 //! egui/eframe on Wayland via wgpu. A store's own pages open in the checkout window,
 //! `atmosify-gui --checkout`, a second process of this program (WebKitGTK can't live in this window).
 //!
-//! Usage: `atmosify-gui [song.flac | Song.atmosify.toml]`
+//! Usage: `atmosify-gui [song.flac… | folder | Song.atmosify.toml]`
 
 mod app;
 mod checkout;
@@ -30,7 +30,9 @@ struct Gui {
     store: store_tab::StoreTab,
     /// The Atmosify folder the Library was last pointed at (either side may change it).
     synced_folder: std::path::PathBuf,
-    /// Asking whether to quit while purchases are still being atmosified.
+    /// The queue window (Advanced mode, Library).
+    queue_open: bool,
+    /// Asking whether to quit while songs are still being atmosified.
     quit_dialog: bool,
     quit_ok: bool,
 }
@@ -42,7 +44,8 @@ struct Gui {
 /// (which knob groups start open), `ATMOSIFY_SHOT_SECTION=3` (select that section, 1-based) and
 /// `ATMOSIFY_SHOT_SEEK=95.5` (playhead, seconds) and `ATMOSIFY_SHOT_MODE=simple|advanced` set up
 /// the state to capture. `ATMOSIFY_SHOT_FOLDER=/dir` (Atmosify folder), `ATMOSIFY_SHOT_OUTPUT=pcm|atmos|both`
-/// and `ATMOSIFY_SHOT_EXPORT=1` (press Atmosify / Render once settled, capture when it's done) test
+/// and `ATMOSIFY_SHOT_EXPORT=1` (press Atmosify / Render once settled, capture when the queue is
+/// done, or while it renders with `ATMOSIFY_SHOT_QUEUED=1`; set `ATMOSIFY_SHOP_HOME` too) test
 /// the Simple-mode flow end to end. `ATMOSIFY_SHOT_TAB=studio|store|library` captures that tab, and
 /// `ATMOSIFY_SHOT_SEARCH="…"` runs a Store search first.
 struct Shot {
@@ -56,7 +59,7 @@ struct Shot {
 
 impl Shot {
     fn tick(&mut self, ctx: &egui::Context, app: &mut app::App) {
-        let exporting = app.export_progress.is_some() || app.pending_export || (self.export && self.positioned && app.exported.is_empty());
+        let exporting = !app.outbox.is_empty() || (self.export && !self.positioned);
         let busy = app.load_progress.is_some() || app.render_progress.is_some() || app.dirty_at.is_some() || matches!(app.sep, app::SepStatus::Running(..)) || exporting;
         if !busy && app.track.is_some() && !self.positioned {
             self.positioned = true;
@@ -111,12 +114,30 @@ impl eframe::App for Gui {
             self.synced_folder = self.library.folder();
             app.settings.folder = Some(self.synced_folder.clone());
         }
+        // The Studio's songs join the queue; finished renders go back to it.
+        if !app.outbox.is_empty() {
+            let songs = std::mem::take(&mut app.outbox);
+            let sent = songs.len();
+            match self.store.enqueue_studio(songs) {
+                Ok(added) => {
+                    app.queued(sent, added);
+                    // Simple mode has the queue on the page.
+                    self.queue_open |= app.settings.mode == app::Mode::Advanced;
+                }
+                Err(e) => app.error(e),
+            }
+        }
+        for j in self.store.take_finished() {
+            app.render_done(&j);
+        }
         if let Some(p) = self.store.play.take().or_else(|| app.play_in_library.take()) {
             app.settings.tab = Tab::Library;
             self.library.play_path(&p);
         }
         if let Some(s) = &mut self.shot {
-            if app.settings.tab == Tab::Store && (self.store.settling() || self.store.busy() > 0) {
+            // Until the queue is done, or (`ATMOSIFY_SHOT_QUEUED=1`) while it renders.
+            let queue = s.export && std::env::var_os("ATMOSIFY_SHOT_QUEUED").is_none() && self.store.queue_len() > 0;
+            if queue || (app.settings.tab == Tab::Store && (self.store.settling() || self.store.busy() > 0)) {
                 s.idle = 0;
             }
             s.tick(&ctx, app);
@@ -133,9 +154,17 @@ impl eframe::App for Gui {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let n = self.store.busy();
-                    if n > 0 {
-                        ui.label(egui::RichText::new(format!("✦ {n} purchase{} on the way", if n == 1 { "" } else { "s" })).color(theme::WARN));
+                    let (n, stuck) = (self.store.queue_len(), self.store.attention());
+                    let mut text = if n > 0 { format!("✦ Queue · {n}") } else { "Queue".to_string() };
+                    if stuck > 0 {
+                        text.push_str(&format!(" · ⚠ {stuck}"));
+                    }
+                    let color = if stuck > 0 { theme::WARN } else if n > 0 { theme::ACCENT } else { theme::MUTED };
+                    // The Store lists the queue under Activity (and its page would cover a window).
+                    if app.settings.tab == Tab::Store {
+                        ui.label(egui::RichText::new(text).color(color)).on_hover_text("Listed under Activity");
+                    } else if ui.selectable_label(self.queue_open, egui::RichText::new(text).color(color)).on_hover_text("Songs from the Studio and the Store, rendered one at a time in order").clicked() {
+                        self.queue_open = !self.queue_open;
                     }
                 });
             });
@@ -156,7 +185,7 @@ impl eframe::App for Gui {
                             simple::status_bar(ui, app);
                             ui.add_space(3.0);
                         });
-                        egui::CentralPanel::default().show(ui, |ui| simple::body(ui, app));
+                        egui::CentralPanel::default().show(ui, |ui| simple::body(ui, app, &mut self.store));
                     }
                     app::Mode::Advanced => advanced(ui, app),
                 }
@@ -169,6 +198,13 @@ impl eframe::App for Gui {
                 self.library.keyboard(&ctx);
                 self.library.show(ui);
             }
+        }
+        if self.queue_open && app.settings.tab != Tab::Store {
+            let mut open = true;
+            egui::Window::new("Queue").open(&mut open).collapsible(false).default_width(420.0).anchor(egui::Align2::RIGHT_TOP, [-10.0, 44.0]).show(&ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| self.store.queue_ui(ui));
+            });
+            self.queue_open = open;
         }
         views::dialogs(&ctx, app);
         views::toasts(&ctx, app);
@@ -191,7 +227,7 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
-    /// Closing while purchases are still downloading or rendering here: ask first (a render
+    /// Closing while songs are still downloading or rendering here: ask first (a render
     /// would be cancelled and run again next time).
     fn quit_guard(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit_ok && self.store.busy() > 0 {
@@ -207,7 +243,7 @@ impl Gui {
             return;
         }
         egui::Window::new("Still atmosifying").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-            ui.label(format!("{n} purchase{} still on the way here. Quit, and it finishes the next time Atmosify opens.", if n == 1 { " is" } else { "s are" }));
+            ui.label(format!("{n} song{} still in the queue. Quit, and the queue carries on the next time Atmosify opens.", if n == 1 { " is" } else { "s are" }));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button(egui::RichText::new("Keep Atmosify open").strong()).clicked() {
@@ -358,7 +394,7 @@ fn main() -> eframe::Result {
                 }
             }
             let synced_folder = app.folder();
-            Ok(Box::new(Gui { app, shot, library, store, synced_folder, quit_dialog: false, quit_ok: false }))
+            Ok(Box::new(Gui { app, shot, library, store, synced_folder, queue_open: false, quit_dialog: false, quit_ok: false }))
         }),
     )
 }

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use atmosify_shop::config::tilde;
-use atmosify_shop::queue::{self, Job, JobState};
+use atmosify_shop::queue::{self, Job, JobState, StudioSong};
 use atmosify_shop::search::{Offer, Results, Song};
 use atmosify_shop::wants::{self, Recipe, Want, WantState};
 use atmosify_shop::{Event, Log, Make, Shop, downloads, prices, spend, store};
@@ -69,6 +69,9 @@ pub struct StoreTab {
     status_at: Option<Instant>,
     prices_mtime: Option<SystemTime>,
     done_seen: Option<HashSet<u64>>,
+    /// Renders that finished since the window last looked (`take_finished`).
+    finished: Vec<Job>,
+    runner_tried: Instant,
     checkout: Option<Child>,
     /// The store pages' panel (`None` until first shown, or when the window can't host it).
     browser: Option<Browser>,
@@ -105,6 +108,8 @@ impl StoreTab {
             status_at: None,
             prices_mtime: None,
             done_seen: None,
+            finished: vec![],
+            runner_tried: Instant::now(),
             checkout: None,
             browser: None,
             browser_tried: false,
@@ -119,6 +124,7 @@ impl StoreTab {
 
     /// Run the inbox and render queue on a thread, unless another Atmosify process holds them.
     fn start_runner(&mut self) {
+        self.runner_tried = Instant::now();
         let Some(shop) = &self.shop else { return };
         match shop.runner_lock() {
             Ok(Some(lock)) => drop(lock),
@@ -150,7 +156,12 @@ impl StoreTab {
                 Event::Stage { id, stage, fraction, .. } => {
                     a.stages.insert(*id, (stage.clone(), *fraction));
                 }
-                Event::Rendered { id, .. } | Event::Held { id, .. } | Event::Failed { id, .. } => {
+                Event::Progress { id, fraction } => {
+                    if let Some(s) = a.stages.get_mut(id) {
+                        s.1 = *fraction;
+                    }
+                }
+                Event::Rendered { id, .. } | Event::Held { id, .. } | Event::Failed { id, .. } | Event::Cancelled { id, .. } => {
                     a.stages.remove(id);
                 }
                 _ => {}
@@ -170,10 +181,14 @@ impl StoreTab {
         self.searching || self.art.values().any(|a| matches!(a, Art::Loading))
     }
 
-    /// Something bought is still on its way here: a download, or a render this process runs.
+    /// Work that quitting would interrupt: a download, or a render this process runs.
     pub fn busy(&self) -> usize {
         let renders = if self.here.load(Ordering::Relaxed) { self.status.jobs.iter().filter(|j| matches!(j.state, JobState::Queued | JobState::Running)).count() } else { 0 };
         renders + self.status.downloads.iter().filter(|d| d.state == "downloading" || d.state == "importing").count()
+    }
+
+    pub fn take_finished(&mut self) -> Vec<Job> {
+        std::mem::take(&mut self.finished)
     }
 
     /// Stop the runner (a render in flight is cancelled and requeued) and the preview.
@@ -241,14 +256,24 @@ impl StoreTab {
         // Refresh the results (quietly) when a render finished or a store page showed new prices.
         let done: HashSet<u64> = self.status.jobs.iter().filter(|j| j.state == JobState::Done).map(|j| j.id).collect();
         let mtime = std::fs::metadata(home.file(prices::FILE)).and_then(|m| m.modified()).ok();
-        let new_done = self.done_seen.as_ref().is_some_and(|seen| done.iter().any(|d| !seen.contains(d)));
+        let mut new_done = false;
+        if let Some(seen) = &self.done_seen {
+            for j in self.status.jobs.iter().filter(|j| j.state == JobState::Done && !seen.contains(&j.id)) {
+                new_done = true;
+                self.finished.push(j.clone());
+            }
+        }
+        // Another process had the queue (`atmosify inbox watch`) and may have quit: take over.
+        if !self.here.load(Ordering::Relaxed) && self.runner_tried.elapsed() > Duration::from_secs(5) {
+            self.start_runner();
+        }
         let new_prices = self.prices_mtime.is_some() && mtime != self.prices_mtime;
         self.done_seen = Some(done);
         self.prices_mtime = mtime.or(Some(SystemTime::UNIX_EPOCH));
         if (new_done || new_prices) && !self.last_query.is_empty() && !self.searching {
             self.search(self.last_query.clone(), true);
         }
-        if self.busy() > 0 {
+        if self.queue_len() > 0 || self.busy() > 0 {
             self.ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
@@ -289,12 +314,7 @@ impl StoreTab {
 
     /// The recipe new purchases get: Simple mode's slider and *Make*.
     fn recipe(app: &App) -> Recipe {
-        let make = match app.settings.simple_output {
-            SimpleOutput::Atmos => Make::Atmos,
-            SimpleOutput::Pcm => Make::Pcm,
-            SimpleOutput::Both => Make::Both,
-        };
-        Recipe { make, slider: app.character }
+        Recipe { make: app.settings.simple_output.make(), slider: app.character }
     }
 
     fn buy(&mut self, app: &App, s: &Song, o: &Offer) {
@@ -652,45 +672,134 @@ impl StoreTab {
         self.status_at = None;
     }
 
+    /// Queue the Studio's songs behind whatever is waiting; returns how many were new.
+    pub fn enqueue_studio(&mut self, songs: Vec<StudioSong>) -> Result<usize, String> {
+        let shop = self.shop.clone().ok_or_else(|| self.error.clone().unwrap_or_default())?;
+        self.status_at = None;
+        shop.enqueue_studio(songs, &self.log()).map_err(|e| format!("Queueing: {e:#}"))
+    }
+
+    /// Renders waiting or running, whoever queued them.
+    pub fn queue_len(&self) -> usize {
+        self.status.jobs.iter().filter(|j| matches!(j.state, JobState::Queued | JobState::Running)).count()
+    }
+
+    /// Renders waiting for you (AWS cap, failed).
+    pub fn attention(&self) -> usize {
+        self.status.jobs.iter().filter(|j| matches!(j.state, JobState::Held | JobState::Failed)).count()
+    }
+
+    /// The whole queue, for the Studio.
+    pub fn queue_ui(&mut self, ui: &mut Ui) {
+        if let Some(e) = &self.error {
+            ui.label(RichText::new(e).color(theme::ERROR));
+            return;
+        }
+        let a = self.jobs_ui(ui, true);
+        let b = self.jobs_ui(ui, false);
+        if !a && !b {
+            ui.label(RichText::new("Nothing queued. Songs from the Studio and the Store render here one at a time, in the order they were added.").small().color(theme::MUTED));
+        }
+    }
+
+    /// The queue's rows: with `open` what's rendering, waiting (in the order it will run) or
+    /// needs you; else what's done. Returns whether there were any.
+    fn jobs_ui(&mut self, ui: &mut Ui, open: bool) -> bool {
+        enum Act {
+            Retry(u64, bool),
+            Cancel(u64),
+            Play(PathBuf),
+        }
+        let mut act = None;
+        let mut any = false;
+        let jobs = &self.status.jobs;
+        if open {
+            let stages = self.activity.lock().unwrap().stages.clone();
+            for j in jobs.iter().filter(|j| j.state == JobState::Running) {
+                any = true;
+                let (stage, f) = stages.get(&j.id).cloned().unwrap_or_else(|| ("Rendering…".into(), 0.0));
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if ui.add_enabled(!j.cancel, egui::Button::new("Cancel").small()).clicked() {
+                            act = Some(Act::Cancel(j.id));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| row(ui, "✦", theme::ACCENT, &j.name, if j.cancel { "Cancelling…" } else { &stage }));
+                    });
+                });
+                ui.add(egui::ProgressBar::new(f).desired_height(4.0).desired_width(ui.available_width()));
+            }
+            for (i, j) in jobs.iter().filter(|j| j.state == JobState::Queued).enumerate() {
+                any = true;
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if ui.small_button("✕").on_hover_text("Take it off the queue").clicked() {
+                            act = Some(Act::Cancel(j.id));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| row(ui, &format!("{}.", i + 1), theme::MUTED, &j.name, &format!("Waiting · {}", job_label(j))));
+                    });
+                });
+            }
+            for j in jobs.iter().rev().filter(|j| matches!(j.state, JobState::Held | JobState::Failed)) {
+                any = true;
+                let held = j.state == JobState::Held;
+                row(ui, if held { "⏸" } else { "✗" }, if held { theme::WARN } else { theme::ERROR }, &j.name, &j.note);
+                let cap = j.note.contains("AWS cap");
+                ui.horizontal(|ui| {
+                    if ui.small_button(if cap { "Render anyway" } else { "Retry" }).on_hover_text("Back to the end of the queue").clicked() {
+                        act = Some(Act::Retry(j.id, cap));
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        act = Some(Act::Cancel(j.id));
+                    }
+                });
+            }
+        } else {
+            let now = store::now();
+            let mut done: Vec<&Job> = jobs.iter().filter(|j| j.state == JobState::Done && !j.outputs.is_empty() && now.saturating_sub(j.updated) < 12 * 3600).collect();
+            done.sort_by_key(|j| std::cmp::Reverse(j.updated));
+            for j in done.into_iter().take(10) {
+                any = true;
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        let p = j.outputs.iter().find(|p| p.extension().is_some_and(|e| e == "mp4")).or(j.outputs.first());
+                        if let Some(p) = p
+                            && ui.button(RichText::new("▶ Play").strong()).on_hover_text("Play it in the Library").clicked()
+                        {
+                            act = Some(Act::Play(p.clone()));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| row(ui, "✓", theme::ACCENT, &j.name, &j.note));
+                    });
+                });
+            }
+        }
+        if let (Some(a), Some(shop)) = (act, self.shop.clone()) {
+            let res = match a {
+                Act::Retry(id, cap) => queue::retry(&shop.home, &[id], cap).map(|_| ()),
+                Act::Cancel(id) => queue::cancel(&shop.home, id),
+                Act::Play(p) => {
+                    self.play = Some(p);
+                    Ok(())
+                }
+            };
+            if let Err(e) = res {
+                self.banner = Some((format!("{e:#}"), true));
+            }
+            self.status_at = None;
+        }
+        any
+    }
+
     fn activity_ui(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("ACTIVITY").small().strong().color(theme::MUTED));
         ui.add_space(4.0);
         let st = &self.status;
-        let stages = self.activity.lock().unwrap().stages.clone();
         let mut any = false;
-        let row = |ui: &mut Ui, icon: &str, color: Color32, title: &str, sub: &str| {
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new(icon).color(color));
-                ui.vertical(|ui| {
-                    ui.label(title);
-                    if !sub.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(sub).small().color(theme::MUTED)).wrap());
-                    }
-                });
-            });
-        };
         for d in st.downloads.iter().rev().filter(|d| d.state == "downloading" || d.state == "importing") {
             any = true;
             row(ui, "⇣", theme::WARN, &d.name, if d.state == "downloading" { "Downloading…" } else { "Filing into your library…" });
         }
-        let mut retry = None;
-        for j in st.jobs.iter().rev().filter(|j| matches!(j.state, JobState::Running | JobState::Queued)) {
-            any = true;
-            let (stage, f) = stages.get(&j.id).cloned().unwrap_or_else(|| (if j.state == JobState::Queued { "Queued".into() } else { "Starting…".into() }, 0.0));
-            row(ui, "✦", theme::WARN, &j.name, &stage);
-            if j.state == JobState::Running {
-                ui.add(egui::ProgressBar::new(f).desired_height(4.0).desired_width(ui.available_width()));
-            }
-        }
-        for j in st.jobs.iter().rev().filter(|j| matches!(j.state, JobState::Held | JobState::Failed)).take(6) {
-            any = true;
-            let held = j.state == JobState::Held;
-            row(ui, if held { "⏸" } else { "✗" }, if held { theme::WARN } else { theme::ERROR }, &j.name, &j.note);
-            let cap = j.note.contains("AWS cap");
-            if ui.small_button(if cap { "Render anyway" } else { "Retry" }).clicked() {
-                retry = Some((j.id, cap));
-            }
-        }
+        any |= self.jobs_ui(ui, true);
+        let st = &self.status;
         let now = store::now();
         let mut forget = None;
         for w in st.wants.iter().rev().filter(|w| w.state == WantState::Waiting && now.saturating_sub(w.created) < wants::MAX_AGE_S).take(8) {
@@ -704,28 +813,11 @@ impl StoreTab {
             any = true;
             row(ui, "✗", theme::ERROR, &d.name, &d.note);
         }
-        let mut play = None;
-        for j in st.jobs.iter().rev().filter(|j| j.state == JobState::Done && !j.outputs.is_empty() && now.saturating_sub(j.updated) < 12 * 3600).take(10) {
-            any = true;
-            row(ui, "✓", theme::ACCENT, &j.name, &j.note);
-            let p = j.outputs.iter().find(|p| p.extension().is_some_and(|e| e == "mp4")).or(j.outputs.first()).cloned();
-            if let Some(p) = p
-                && ui.button(RichText::new("▶ Play").strong()).on_hover_text("Play it in the Library").clicked()
-            {
-                play = Some(p);
-            }
-        }
+        any |= self.jobs_ui(ui, false);
         if !any {
             ui.label(RichText::new("Nothing yet. Buy a song and it shows up here.").color(theme::MUTED));
         }
-        if let Some(p) = play {
-            self.play = Some(p);
-        }
         if let Some(shop) = self.shop.clone() {
-            if let Some((id, cap)) = retry {
-                let _ = queue::retry(&shop.home, &[id], cap);
-                self.status_at = None;
-            }
             if let Some(id) = forget {
                 let _ = wants::cancel(&shop.home, id);
                 self.status_at = None;
@@ -738,11 +830,34 @@ impl StoreTab {
     }
 }
 
+fn row(ui: &mut Ui, icon: &str, color: Color32, title: &str, sub: &str) {
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new(icon).color(color));
+        ui.vertical(|ui| {
+            ui.label(title);
+            if !sub.is_empty() {
+                ui.add(egui::Label::new(RichText::new(sub).small().color(theme::MUTED)).wrap());
+            }
+        });
+    });
+}
+
 fn money(p: f64, currency: Option<&str>) -> String {
     match currency {
         _ if p == 0.0 => "Name your price".into(),
         Some("USD") | None => format!("${p:.2}"),
         Some(c) => format!("{p:.2} {c}"),
+    }
+}
+
+/// What a queued job makes: `Max Wow → Dolby Atmos`, or a Studio job's preset and targets.
+fn job_label(j: &Job) -> String {
+    match &j.studio {
+        Some(s) => {
+            let t: Vec<&str> = s.targets.iter().map(|t| if t == "atmos" { "Dolby Atmos" } else { t }).collect();
+            format!("{} → {}", s.preset, t.join(" + "))
+        }
+        None => recipe_label(Recipe { make: j.make, slider: j.slider }),
     }
 }
 
