@@ -1,11 +1,228 @@
 # Atmosify
 
-Stereo songs → immersive, Atmos-style multichannel playback and masters, rendered **live** from
-the Linux PC to the RX-V6A over HDMI (`5.1.2-RH`), or exported to any layout from 2.0 to 9.1.6
-plus binaural. The design lives in [`DESIGN.md`](DESIGN.md); this README covers building,
-running, and what is implemented so far.
+<img src="packaging/linux/atmosify.svg" alt="Atmosify logo" width="150" align="left" hspace="24" vspace="6">
 
-## Build
+**Turn any stereo song into Dolby Atmos.**
+
+Got an Atmos receiver, height speakers, and a music library that's almost all stereo? Tired of
+the receiver's upmixer smearing the whole mix around the room and calling it surround? Waiting
+for a label to put out an Atmos mix of the songs you actually listen to, when for most of them
+it never will?
+
+<br clear="left">
+
+Drop a song on Atmosify and it takes the song apart. A neural network separates it into stems;
+an analyser finds the verses, choruses, builds and drops; every part gets its own place in your
+room and moves with the music. Then it renders **real Dolby Atmos** with Dolby's own encoder
+(about three cents a song, on your AWS account), or lossless multichannel PCM that plays **live**
+on the receiver while you turn the knobs. One slider runs from *Faithful* to *Wow*. At zero
+immersion the render nulls against the original to −120 dB, so you're always one knob away from
+the song as it was mixed.
+
+<p align="center">
+  <img src="docs/img/studio-advanced.png" alt="The Studio's Advanced editor: section, waveform, beat and stem lanes across the top, the knobs on the left, the room seen from above with every part of the song placed in it, and the export panel on the right" width="100%">
+  <br>
+  <sub>The Studio's Advanced editor: sections, beats and stems on the timeline; every part of the song placed in the room.</sub>
+</p>
+
+## Quick start
+
+```sh
+tools/install.sh        # build and install for your user (no sudo)
+atmosify-gui            # ✦ Studio · 🛒 Store · ▶ Library
+```
+
+Drop a song on the window, move the **Faithful ↔ Wow** slider and press **✦ Atmosify**. The render
+lands in the **▶ Library**, which bitstreams it to the receiver. Stems need a one-time model
+install first: see [Separation models](#separation-models-one-time).
+
+Prefer a terminal?
+
+```sh
+atmosify play song.flac --preset max-wow                     # live 5.1.2-RH to the AVR
+atmosify render song.flac --layouts atmos,7.1.4,binaural     # real Dolby Atmos (shows the cost, asks first) + files
+atmosify play "Song [Atmos 5.1.2-FH].mp4"                    # bitstream it: the AVR shows "Dolby Atmos"
+```
+
+## Why you want this
+
+**Your receiver's upmixer is guessing.** Dolby Surround and Neural:X work on the finished stereo
+mix in real time, a few milliseconds at a time. They can't tell the vocal from the synth that
+shares the center with it, and they don't know a chorus from a verse. Atmosify works offline on
+the whole song: it has the stems, it knows the song's structure, and it shows you where every part
+goes.
+
+**A PC can't reach the front heights on its own.** Over HDMI, a receiver like the Yamaha RX-V6A
+takes 8-channel PCM only as 7.1. Height channels sent as PCM are refused. The way in is a Dolby
+Atmos bitstream, and Dolby's encoder is licensed. Atmosify runs it as an AWS MediaConvert job in
+your own account: about $0.03 for a 3½-minute song, with the estimate shown before anything runs
+and the job's S3 files deleted afterwards. What comes back is a standard DD+ JOC `.mp4` that the
+receiver shows as *Dolby Atmos*.
+
+**Faithful or Wow, your call.** *Max Faithful* keeps the original image up front and wraps the
+ambience gently around you. *Max Wow* puts you inside the band: drums in front, the other
+instruments around you, the mix moving with each section. Everything in between is one slider,
+and every knob is there if you want it. The ambience that wraps around you is extracted from the
+song itself, and the split is sum-preserving: Immersion 0 nulls against the original.
+
+**Buy a song and it's done for you.** The Store searches Bandcamp, Beatport, Qobuz, Traxsource and
+SoundScout at once, lossless only, with Bandcamp's real prices. You pay on the store's own page,
+inside the app. The download is filed, packed to FLAC (checked bit-exact), atmosified, and shows
+up in the Library.
+
+## What you get
+
+| Output | How | On the RX-V6A |
+|---|---|---|
+| **Live preview** | 8-ch 24-bit PCM over HDMI, re-rendered as you edit | 5.1.2-RH: the backs drive the rear heights (Straight) |
+| **Dolby Atmos `.mp4`** | DD+ JOC from AWS MediaConvert, bitstreamed over IEC 61937 | 5.1.2-FH: front heights lit, *Dolby Atmos* on the display |
+| **Files** | FLAC or WAV in any layout from 2.0 to 9.1.6, plus binaural | for other rooms, headphones, the RX-A6A |
+| **Google Cast** | the file as it is, to a TV that passes it to the AVR over eARC | DD+ Atmos (verified on the living-room TV) |
+
+- **Neural stems.** HTDemucs v4 (`htdemucs`, the fine-tuned bag `htdemucs_ft`, `htdemucs_6s`),
+  exported from Meta's official weights and run through ONNX Runtime on CUDA or the CPU (Draft:
+  15× real time on 48 CPU threads). The Demucs STFT, segmenting, shifts and bagging are ported to Rust and
+  checked against PyTorch. Wiener consistency makes the stems sum back to the mix.
+- **Structure analysis.** Tempo, beats, downbeats, sections (intro, verse, pre-chorus, chorus,
+  build, drop, breakdown, bridge, outro) and events (drop, build, hit, stop, vocal), in under a
+  second for a 3½-minute song. Edit it on the timeline, or import All-In-One, SongFormer or
+  Audacity labels.
+- **A Director and motion.** Per-section knob moves: verses stay intimate, choruses open up, drops
+  hit, each landing on a downbeat. Parts drift, orbit, fly over, lift and bloom, tempo-synced;
+  pinned stems (lead vocal, bass, kick and snare), the low end and the ambience stay put.
+- **A placement engine with every knob.** Azimuth warp, front width, center modes, elevation,
+  height air, ambience → heights, envelopment, precedence, mirror modes, derived LFE, per-stem gain,
+  position, width and filters. [Twelve presets](#presets) from *Max Faithful* to *Dome*, plus a
+  Pro Logic II–style matrix for A/B.
+- **Instant A/B.** Change a knob and hear it about a second later. *Original / Atmosified* switches
+  to the loudness-matched original with a crossfade.
+- **Mastering.** BS.1770-4 loudness (within 0.05 LU of `ebur128`), a linked 4× true-peak limiter,
+  remaster tone (tilt, bass, presence, air), punch, glue and TPDF dither. QC checks loudness, true
+  peak, NaN, clipping, DC and combing.
+- **A Store** that finds the lossless copy, opens the store's page in a panel, and atmosifies the
+  download.
+- **A Library** that plays the Atmosify folder: Atmos bitstreamed, PCM as 8-channel HDMI, levels
+  matched between the two, or cast to a TV.
+- **A CLI for all of it**, from `atmosify analyze` to `atmosify null`.
+
+## How it works
+
+```mermaid
+flowchart LR
+    src["Stereo song<br/>FLAC · WAV · anything ffmpeg reads"] --> qa["Decode + source QA"]
+    qa --> stems["HTDemucs stems<br/>ONNX Runtime, CUDA or CPU"]
+    qa --> ana["Structure<br/>tempo · bars · sections · events"]
+    stems --> ana
+    stems --> split["Sum-preserving split<br/>ambience · pan slices · bands"]
+    ana --> director["Director + motion"]
+    split --> place["Placement<br/>in the room"]
+    director --> place
+    place --> render["Render · remaster · master"]
+    render --> live["Live PCM<br/>to the AVR over HDMI"]
+    render --> files["FLAC / WAV<br/>2.0 … 9.1.6 · binaural"]
+    render --> atmos["AWS MediaConvert<br/>Dolby Atmos .mp4"]
+    files --> lib["▶ Library"]
+    atmos --> lib
+    lib --> out["AVR bitstream · HDMI PCM · Google Cast"]
+```
+
+The full design, from the decomposition tree to the Director's rules, is in
+[`DESIGN.md`](DESIGN.md). The Store's is in [`docs/shop-design.md`](docs/shop-design.md).
+
+## The app
+
+`atmosify-gui` is one window with three tabs. `atmosify-player [folder]` opens the Library on its own.
+
+### ✦ Studio
+
+<p align="center">
+  <img src="docs/img/studio-simple.png" alt="Simple mode: the song with its sections and waveform, the Faithful to Wow slider at Max Wow, the Make choice and the Atmosify button" width="100%">
+</p>
+
+1. **Simple mode** is the default. The **Atmosify folder** at the top is where renders go
+   (`~/Music/atmosify` by default; click to change it). Drop a song on the window or click to pick
+   one, and move the **Faithful ↔ Wow** slider. *Preview* plays it live on the AVR, re-rendered as
+   you move the slider; *Original / Atmosified* is the A/B.
+2. Choose what to **Make**: *Dolby Atmos (AWS)* (the default: ≈ $0.01 per minute of audio, shown on
+   the button), *5.1.2-RH lossless* (FLAC, free and local), or *Both*. Press **✦ Atmosify**. If the
+   stems are still separating it waits for them, then renders into the Atmosify folder.
+3. The render shows up in the **▶ Library**; ▶ Play under a finished render opens it there.
+
+**Advanced ▸** (top right) is the full editor in the screenshot up top: every knob, the timeline,
+per-layer edits, all export formats. It shares everything with Simple mode; changes there show as
+*Custom (Advanced)* next to the slider, with *Back to the slider*.
+
+### 🛒 Store
+
+<img src="docs/img/store.png" alt="The Store tab: a search for Pegboard Nerds, each song with its cover, a preview button and every store's offer; Bandcamp marked best at $1.29 with a Buy button" width="400" align="right">
+
+1. **Search.** Each song lists every store's lossless offer: **Bandcamp** with its real price
+   (FLAC, WAV, AIFF, ALAC), **Beatport**, **Qobuz** and **Traxsource** as links, and
+   **SoundScout** for Monstercat songs (a subscription). A Beatport price you have seen on its
+   page shows up in later searches too (*seen*). ★ *best* marks the cheapest definite lossless
+   price. ▶ on the cover plays a preview.
+2. **Buy** (or **Open**) shows the store's own page in the **panel on the right** of the Store
+   tab (an embedded browser). Sign in once per store (it remembers you), pay on the store's page
+   (Atmosify never sees it; the address above the page shows where you are) and download the
+   **lossless** file. On Beatport the listed price is the MP3: add the FLAC/WAV upgrade.
+3. **It comes straight back.** Filed under `~/Music/<Artist>/<Album>/` (WAV/AIFF packed to FLAC,
+   checked bit-exact; the purchase names an untagged file), then atmosified with the recipe at
+   the top into `~/Music/atmosify`. The recipe is **Atmosify as** Max Faithful / Balanced / Max
+   Wow and **Make** Dolby Atmos (AWS) / 5.1.2-RH / Both, the same setting as the Studio's slider
+   and *Make*. **Activity** shows each stage; **▶ Play** switches to the Library and plays it.
+   Songs already in your library get **✦ Atmosify** instead of Buy.
+
+<br clear="right">
+
+While the app is open it also files and atmosifies lossless downloads that land in `~/Downloads`
+(from any store or browser), and renders what's queued. Quitting mid-render asks first; the render
+runs again next time. Real Atmos renders stop at `aws_monthly_cap_usd` (default $5/month) and wait
+for *Render anyway*.
+
+The panel is an X11 window inside the app's, so the app runs through **XWayland** (crisp with
+GNOME's native XWayland scaling). `ATMOSIFY_WAYLAND=1 atmosify-gui` keeps native Wayland; store
+pages then open in a separate checkout window (`atmosify-gui --checkout`).
+
+The same pipeline works without the app: `atmosify inbox watch` (or `atmosify inbox service
+--install`, a systemd user unit) files and atmosifies lossless downloads that land in `~/Downloads`
+from any store and any browser; `atmosify import FILE|ZIP…` does it by hand; `atmosify search …`
+is the Store's search in a terminal. Settings: `~/.config/atmosify/shop.toml`.
+
+### ▶ Library
+
+<p align="center">
+  <img src="docs/img/library.png" alt="The Library tab: eleven atmosified songs, each with its Atmos 5.1.2-FH version, the output picker at the top and the transport at the bottom" width="100%">
+</p>
+
+The Library plays the Atmosify folder (`~/Music/atmosify`; its 📁 button changes the same folder
+the Studio uses). A new render shows up the moment it finishes, marked *NEW* and selected.
+Double-click a song to play its best version for the output, or click a version: Atmos `.mp4`s are
+bitstreamed to the AVR (expect "Dolby Atmos"), PCM renders go out as 8-ch HDMI, and *System
+default* plays a stereo downmix. Pick the output at the top right; the Cast devices on the network
+are listed there too.
+
+> [!NOTE]
+> **Levels.** The AVR plays Atmos files at their dialnorm (≈ −31 LUFS), about 20 dB below the PCM
+> renders at the same volume. *Match levels* (on by default) turns PCM down to the same level, so
+> switching versions never jumps. With it off PCM is bit-perfect, and a version more than 10 dB
+> louder than the last one asks before playing.
+
+**One HDMI output, two players.** The Studio's preview and the Library both open the receiver
+exclusively. Press play in either one and the other pauses and hands the output over (within half
+a second, even if its window is minimised).
+
+**Casting (v0.14).** The Output menu's *Cast* section lists the Google Cast devices on the network
+(⟳ searches again). The render goes to the device **as it is**, with nothing downmixed: the device
+fetches it from the Library and decodes it, or a TV on eARC with its digital audio output on
+*Pass-through/Auto* hands the Atmos stream to the AVR. Play, pause, seek, *Continue* and the
+device's volume work as usual; *Match levels* doesn't apply. Devices that would need a stereo
+downmix are not offered, which leaves out the Yamahas' DLNA/AirPlay inputs. Needs `avahi-browse`
+(Fedora: `avahi-tools`), and the device must reach the Library's port: a free one, or
+`ATMOSIFY_CAST_PORT`.
+
+## Install
+
+### Build
 
 Rust ≥ 1.95 (edition 2024), `alsa-lib-devel`, and `ffmpeg`/`ffprobe` on `PATH` (Fedora: `ffmpeg-free`).
 
@@ -33,16 +250,16 @@ one version. Nothing needs sudo:
 - `~/.local/lib/atmosify/`: the binaries, ONNX Runtime's provider libraries (copied out of ort's
   cache) and `VERSION`.
 - `~/.local/bin/`: launchers.
-- Menu entries *Atmosify* and *Atmosify Player*, with icons.
+- A menu entry, *Atmosify*, with its icon.
 
 A failed build leaves the installed version untouched. `PREFIX=/some/where tools/install.sh`
 installs elsewhere. It warns about any other copy on your `PATH` and about running instances, which
 keep the old version until you restart them.
 
-### Stems: install a separation model (one time)
+### Separation models (one time)
 
-Neural stems (Phase 2) use HTDemucs v4. Weights are never bundled: the converter downloads
-Meta's official safetensors from the Hugging Face hub (`adefossez/HTDemucs*`, sha256-pinned in
+Neural stems use HTDemucs v4. Weights are never bundled: the converter downloads Meta's official
+safetensors from the Hugging Face hub (`adefossez/HTDemucs*`, sha256-pinned in
 `models/manifest.toml`), exports the network core to ONNX, checks ONNX Runtime against PyTorch
 and writes reference vectors for the Rust tests. Python is needed only for this step.
 
@@ -68,87 +285,18 @@ folder Atmosify searches (nothing system-wide):
 `auto` (the default) uses CUDA when those libraries load *and* the GPU has ≥ 8 GB free
 (`ATMOSIFY_GPU_MEM_GB`), else the CPU; `--sep-device cpu|cuda` or `ATMOSIFY_DEVICE` forces one.
 
-## Run
+### Runs on
 
-### The everyday flow: Atmosify a song, play it in the Library
+Linux (built and used on Fedora 43 with GNOME), with the GUI on egui/wgpu. The live path and the
+room profile, `rooms/living-room-v6a.toml`, are tuned for a Yamaha RX-V6A in 5.1.2 with Klipsch
+Reference Premiere II speakers (front heights on the A6A to come). The live path finds the HDMI
+port whose ELD reports 8-ch LPCM; any receiver that decodes DD+ Atmos plays the `.mp4`s.
 
-```sh
-atmosify-gui                                       # tabs: ✦ Studio · 🛒 Store · ▶ Library
-atmosify-player [folder]                           # the Library tab on its own (optional)
-```
-
-1. In the **✦ Studio** tab (Simple mode, the default), the **Atmosify folder** at the top is where
-   renders go (`~/Music/atmosify` by default; click to change it). Drop a song on the window or
-   click to pick one, and move the **Faithful ↔ Wow** slider. *Preview*
-   plays it live on the AVR, re-rendered as you move the slider; *Original / Atmosified* is the A/B.
-2. Choose what to **Make**: *Dolby Atmos (AWS)* (the default: ≈ $0.01 per minute of audio, shown on
-   the button), *5.1.2-RH lossless* (FLAC, free and local), or *Both*. Press **✦ Atmosify**. If the
-   stems are still separating it waits for them, then renders into the Atmosify folder.
-3. The **▶ Library** tab (the player; it plays the Atmosify folder, `~/Music/atmosify`, and its
-   📁 button changes the same folder; ▶ Play under a finished render opens it) lists the render the moment it finishes
-   (*NEW*, selected). Double-click the song to play its best version for the output, or click a
-   version: Atmos `.mp4`s are bitstreamed to the AVR (expect "Dolby Atmos"), PCM renders go out as
-   8-ch HDMI, and *System default* plays a stereo downmix. Pick the output at the top right; the
-   Cast devices on the network are listed there too.
-
-**Advanced ▸** (top right) is the full editor: every knob, the timeline, per-layer edits, all export
-formats. It shares everything with Simple mode; changes there show as *Custom (Advanced)* next to the
-slider, with *Back to the slider*.
-
-**Levels in the Player:** the AVR plays Atmos files at their dialnorm (≈ −31 LUFS), about 20 dB
-below the PCM renders at the same volume. *Match levels* (on by default) turns PCM down to the same
-level, so switching versions never jumps. With it off PCM is bit-perfect, and a version more than
-10 dB louder than the last one asks before playing.
-
-**One HDMI output, two apps:** the GUI's preview and the Player both open the receiver exclusively.
-Press play in either one and the other pauses and hands the output over (within half a second, even
-if its window is minimised).
-
-**Casting (v0.14):** the Output menu's *Cast* section lists the Google Cast devices on the network
-(⟳ searches again). The render goes to the device **as it is**, with nothing downmixed: the device
-fetches it from the Player and decodes it, or a TV on eARC with its digital audio output on
-*Pass-through/Auto* hands the Atmos stream to the AVR. Play, pause, seek, *Continue* and the device's
-volume work as usual; *Match levels* doesn't apply. Devices that would need a stereo downmix are not
-offered, which leaves out the Yamahas' DLNA/AirPlay inputs. Needs `avahi-browse` (Fedora:
-`avahi-tools`), and the device must reach the Player's port: a free one, or `ATMOSIFY_CAST_PORT`.
-
-Player keys: `Space` play/pause · `Enter` play the selected song · `↑` `↓` select · `←` `→` ±10 s.
-
-### Buy a song: the 🛒 Store tab (docs/shop-design.md)
-
-1. **Search** in the Store tab. Each song lists every store's lossless offer: **Bandcamp** with its real
-   price (FLAC, WAV, AIFF, ALAC), **Beatport**, **Qobuz** and **Traxsource** as links, and
-   **SoundScout** for Monstercat songs (a subscription). A Beatport price you have seen on its page
-   shows up in later searches too (*seen*). ★ *best* marks the cheapest definite lossless price.
-   ▶ on the cover plays a preview.
-2. **Buy** (or **Open**) shows the store's own page in the **panel on the right** of the Store tab
-   (an embedded browser). Sign in once per store (it remembers you), pay on the store's page
-   (Atmosify never sees it; the address above the page shows where you are) and download the
-   **lossless** file. On Beatport the listed price is the MP3: add the FLAC/WAV upgrade.
-   The panel is an X11 window inside the app's, so the app runs through **XWayland** (crisp with
-   GNOME's native XWayland scaling). `ATMOSIFY_WAYLAND=1 atmosify-gui` keeps native Wayland; store
-   pages then open in a separate checkout window (`atmosify-gui --checkout`).
-3. The download comes straight back: filed under `~/Music/<Artist>/<Album>/` (WAV/AIFF packed to
-   FLAC, checked bit-exact; the purchase names an untagged file), then atmosified with the recipe at
-   the top (**Atmosify as** Max Faithful / Balanced / Max Wow, **Make** Dolby Atmos (AWS) /
-   5.1.2-RH / Both; the same setting as the Studio's slider and *Make*) into `~/Music/atmosify`.
-   **Activity** shows each stage; **▶ Play** switches to the Library and plays it. Songs already in
-   your library get **✦ Atmosify** instead of Buy.
-
-While the app is open it also files and atmosifies lossless downloads that land in `~/Downloads`
-(from any store or browser), and renders what's queued. Quitting mid-render asks first; the render
-runs again next time. Real Atmos renders stop at `aws_monthly_cap_usd` (default $5/month) and wait
-for *Render anyway*.
-
-The same pipeline works without the app: `atmosify inbox watch` (or `atmosify inbox service
---install`, a systemd user unit) files and atmosifies lossless downloads that land in `~/Downloads`
-from any store and any browser; `atmosify import FILE|ZIP…` does it by hand; `atmosify search …`
-is the Store's search in a terminal. Settings: `~/.config/atmosify/shop.toml`.
-
-### Everything else
+## Command line
 
 ```sh
 atmosify-gui [song.flac | Song.atmosify.toml]      # the GUI (drag-and-drop works too)
+atmosify-player [folder]                           # the Library on its own
 
 atmosify info song.flac                            # probe + source QA
 atmosify play song.flac --preset balanced          # live 5.1.2-RH to the AVR (Ctrl-C to stop)
@@ -177,9 +325,14 @@ atmosify scene --preset stage --layout 5.1.4       # dump objects, positions and
 atmosify null song.flac                            # Immersion 0 ≡ original (≤ −90 dB) for every preset
 atmosify qc "out/Song [5.1.2-RH].flac"             # loudness, true peak, NaN/clip/DC, energy map, combing flags
 atmosify bench song.flac                           # time the knob-change re-render path
+atmosify inbox watch                               # file + atmosify lossless downloads as they land (no app needed)
+atmosify inbox service --install                   # the same as a systemd user unit, at login
+atmosify inbox status                              # config, queue, this month's AWS estimate, recent arrivals
+atmosify import FILE|ZIP…                          # file + atmosify by hand
+atmosify search "artist title"                     # the Store's search, in a terminal
 ```
 
-### Real Dolby Atmos (AWS MediaConvert, DESIGN §13.3)
+## Real Dolby Atmos (AWS MediaConvert, DESIGN §13.3)
 
 The only way to light the front heights from the PC (and all four on an A6A). Dolby's licensed
 encoder runs as a MediaConvert job in **your** AWS account; Atmosify drives it with the AWS CLI
@@ -207,28 +360,72 @@ song takes about 1.5 min (292 MB up) and costs about **$0.03**; the estimate (�
 minute, 10 s minimum) is shown and must be confirmed first (`--yes` skips the prompt). In the GUI,
 tick *Real Atmos (AWS)* in Export, confirm the cost, then ▶ AVR next to the `.mp4` bitstreams it.
 
-**Level:** MediaConvert sets dialnorm from the measured loudness, and the AVR plays every Dolby
-stream at its dialnorm. So the Atmos file sounds **much quieter** than the live PCM render at the
-same volume. That is normal Dolby behaviour, not a fault: turn up gradually, and back down before
-switching to PCM. For the same reason, Atmos feeds master *Match source* to −18 LUFS (Dolby's music
-level, no limiting); a loud master would only be turned down further.
+> [!IMPORTANT]
+> **The Atmos file plays much quieter than the live PCM render at the same volume.** MediaConvert
+> sets dialnorm from the measured loudness, and the AVR plays every Dolby stream at its dialnorm.
+> That is normal Dolby behaviour, not a fault: turn up gradually, and back down before switching to
+> PCM. For the same reason, Atmos feeds master *Match source* to −18 LUFS (Dolby's music level, no
+> limiting); a loud master would only be turned down further.
 
-Keep the V6A in **Straight** for discrete 5.1.2-RH (DSur/Neural:X move the amp pair to front
-presence and upmix). Volume stays on the AVR; Atmosify outputs at unity.
+> [!TIP]
+> Keep the V6A in **Straight** for discrete 5.1.2-RH (DSur/Neural:X move the amp pair to front
+> presence and upmix). Volume stays on the AVR; Atmosify outputs at unity.
 
-### GUI keys (Advanced mode; Simple mode has Space and A/B)
+## Layouts
 
-`Space` play/pause · `A` / `B` original / immersive (loudness-matched, crossfaded) · `S` solo the
-hovered speaker · `P` snapshot. Click a speaker to solo, right-click to mute. Right-drag on the
-waveform to set the preview loop. Double-click a knob's label to reset it to the preset.
-Click an object in the room view to open its stem in the per-layer panel; with that stem's
-*Position* override on, drag in the room (top view) to place it. The room view follows the
-Director and motion at the playhead.
+`atmosify layouts` lists them with their HDMI channel maps.
+
+| Layout | Ch | Speakers | Notes |
+|---|---:|---|---|
+| 2.0 | 2 | L R | |
+| 3.1 | 4 | L R C LFE | |
+| 5.1 | 6 | L R C LFE Ls Rs | |
+| 7.1 | 8 | L R C LFE Lss Rss Lrs Rrs | |
+| **5.1.2-RH** | 8 | L R C LFE Ls Rs Lrh Rrh | **Live on the RX-V6A**: plain 7.1 PCM; the backs drive the rear heights in Straight |
+| **5.1.2-FH** | 8 | L R C LFE Ls Rs Lfh Rfh | Refused by the RX-V6A as PCM; reached through an Atmos bitstream |
+| 5.1.2 | 8 | L R C LFE Ls Rs Ltm Rtm | Top-middle heights |
+| 5.1.4 | 10 | L R C LFE Ls Rs Ltf Rtf Ltr Rtr | The MediaConvert Atmos feed; the RX-A6A target |
+| 7.1.2 | 10 | L R C LFE Lss Rss Lrs Rrs Ltm Rtm | |
+| 7.1.4 | 12 | L R C LFE Lss Rss Lrs Rrs Ltf Rtf Ltr Rtr | |
+| 9.1.4 | 14 | L R C LFE Lss Rss Lrs Rrs Lw Rw Ltf Rtf Ltr Rtr | |
+| 9.1.6 | 16 | L R C LFE Lss Rss Lrs Rrs Lw Rw Ltf Rtf Ltm Rtm Ltr Rtr | Wides and top-middles have no WAV mask bit: the sidecar labels them |
+| Binaural | 2 | headphones | Spherical-head model |
+
+## Presets
+
+The slider runs through the three *Character* anchors; Advanced mode has the whole catalog
+(`atmosify presets`). User presets go in `~/.config/atmosify/presets/`.
+
+| Preset | What it does |
+|---|---|
+| **Max Faithful** | Original image up front; ambience wraps gently. Room-fill upmix. |
+| **Balanced** | Halfway: a clearly immersive stage with tasteful section dynamics. |
+| **Max Wow** | Inside the band: drums in front, the other instruments around you, every part in its own place; the mix evolves by section. |
+| Room Fill | Ambience-only upmix (≈ a better Dolby Surround upmixer). |
+| Stage | Band on a front stage including front heights; hall around and above. With stems: vocal focused in C, cymbals and pads lifted. |
+| In the Band | Instruments wrap around you; vocals, bass and kick pinned front. Best with stems. |
+| Vocal Spotlight | Dry vocal in C; its reverb lifted overhead; instruments widened. Needs stems (else acts as Focused). |
+| Mirror + Accents | Front L/R mirrored to the surrounds (with stems: the instruments, not the vocal); elements lifted for accent. |
+| Dome | Diffuse overhead field, pads and vocal reverb overhead, slow drift in intros, breakdowns and outros. |
+| Director | Section-aware dynamics on top of Balanced: Director at 100 % (chorus up, verse intimate, drops hit). |
+| Classic Matrix | Pro Logic II–style matrix reference engine, for A/B comparison. |
+| Manual | Balanced, as a base for placing layers yourself in the per-layer panel. |
+
+## Keys
+
+**Studio, Advanced mode** (Simple mode has Space and A/B): `Space` play/pause · `A` / `B` original
+/ immersive (loudness-matched, crossfaded) · `S` solo the hovered speaker · `P` snapshot. Click a
+speaker to solo, right-click to mute. Right-drag on the waveform to set the preview loop.
+Double-click a knob's label to reset it to the preset. Click an object in the room view to open its
+stem in the per-layer panel; with that stem's *Position* override on, drag in the room (top view)
+to place it. The room view follows the Director and motion at the playhead.
 
 **Sections lane:** click a section to edit it (*Sections & motion*: label, cluster, bounds, Director
 off, per-knob delta overrides, motion), double-click to play from it, drag a boundary to move it
 (snaps to downbeats; Shift: beats; Alt: free), right-click for label / split / merge / delete.
 Hatched = the analysis is unsure. *Import… / Export… / Reset* sit above the section editor.
+
+**Library:** `Space` play/pause · `Enter` play the selected song · `↑` `↓` select · `←` `→` ±10 s.
 
 ## Workspace (DESIGN §15.1)
 
@@ -236,15 +433,16 @@ Hatched = the analysis is unsure. *Import… / Export… / Reset* sit above the 
 |---|---|
 | `crates/core` | Layout registry + wire mappings (Appendix A), room profiles, the full §12 parameter schema, presets + Character anchors (`at(t)` interpolation), scene (objects with groups and automation lookups), per-layer overrides, accent rules, analysis (sections, editing helpers), Director rules, project, provenance |
 | `crates/dsp` | √Hann STFT engine (segment-parallel, COLA-checked), RBJ biquads / LR4, velvet-noise decorrelator, BS.1770-4 loudness + 4× true peak, offline linked TP limiter, glue, punch, split-band de-esser, TPDF dither, pink noise, binaural virtualizer |
-| `crates/engine` | **structure analysis** (`analysis/`: features, rhythm, structure, events, import), the **Director** and motion (`director`), **real Atmos** (`atmos`: AWS MediaConvert via the AWS CLI) and IEC 61937 **bitstream** playback, ffprobe/ffmpeg ingest + rubato resampling + decode cache, source QA, configurable sum-preserving splitter (PAE, pan slices, HPSS pads, bands), the render **library** (sidecar-indexed, for the Player), the HDMI **handoff** between apps, **Google Cast** output (`cast/`: Avahi discovery, token-guarded range HTTP server, Cast v2 client), **neural separation** (`separate/`: model registry, HTDemucs via ONNX Runtime, CUDA/CPU, stem cache), **stems** (Wiener consistency, residual, per-stem splits, activity, crash events), allocentric panner, placement engine (DSP-only + stems, element accents, overrides) + Classic Matrix, chunk-parallel renderer, remaster/master, ALSA hw playback with chmap set/readback, HDMI/ELD detection, export (FLAC/WAV + sidecar), QC, testgen, knob journal + snapshots |
+| `crates/engine` | **structure analysis** (`analysis/`: features, rhythm, structure, events, import), the **Director** and motion (`director`), **real Atmos** (`atmos`: AWS MediaConvert via the AWS CLI) and IEC 61937 **bitstream** playback, ffprobe/ffmpeg ingest + rubato resampling + decode cache, source QA, configurable sum-preserving splitter (PAE, pan slices, HPSS pads, bands), the render **library** (sidecar-indexed, for the Library), the HDMI **handoff** between players, **Google Cast** output (`cast/`: Avahi discovery, token-guarded range HTTP server, Cast v2 client), **neural separation** (`separate/`: model registry, HTDemucs via ONNX Runtime, CUDA/CPU, stem cache), **stems** (Wiener consistency, residual, per-stem splits, activity, crash events), allocentric panner, placement engine (DSP-only + stems, element accents, overrides) + Classic Matrix, chunk-parallel renderer, remaster/master, ALSA hw playback with chmap set/readback, HDMI/ELD detection, export (FLAC/WAV + sidecar), QC, testgen, knob journal + snapshots |
 | `crates/cli` | `atmosify` |
-| `crates/gui` | `atmosify-gui` (egui/eframe 0.38, wgpu, Wayland): the **Atmosify** tab (Simple + Advanced modes), the **Store** tab (`store_tab`), the **Library** tab (`player/`, also the standalone `atmosify-player`), and the checkout window (`checkout/`: tao + wry/WebKitGTK, `atmosify-gui --checkout`, with the Beatport page reader) |
+| `crates/gui` | `atmosify-gui` (egui/eframe 0.38, wgpu; XWayland by default): the **Studio** tab (Simple + Advanced modes), the **Store** tab (`store_tab`, with the store's pages in a reparented X11 panel, `checkout/embed.rs`), the **Library** tab (`player/`, also the standalone `atmosify-player`), and the checkout window (`checkout/`: tao + wry/WebKitGTK, `atmosify-gui --checkout`, with the Beatport page reader) |
 | `crates/shop` | Store search (iTunes metadata, Bandcamp prices, store links, prices seen on pages), Wants, the Downloads inbox (polling, safe unzip, lossless gate, WAV → FLAC bit-exact, tags), the source library, the render queue (Simple mode's recipe, monthly AWS cap) |
 | `presets/` | `anchors.toml` (Max Faithful / Balanced / Max Wow), `catalog.toml` (the strategy list), `accents.toml` (accent rules), `director.toml` (per-section deltas, motion, attacks) — embedded at build time; user presets go in `~/.config/atmosify/presets/` |
 | `rooms/` | `living-room-v6a.toml` (RP II positions, height HPF, live = 5.1.2-RH on the S90H/V6A link) |
 | `models/` | `manifest.toml`: separation models, upstream weights + sha256 (no weights in the repo) |
 | `tools/` | `install.sh` (install / update / uninstall the apps), `export-demucs-onnx.py` (one-time model conversion), `s1-speaker-check.sh`, `dd-check.sh` (the S6/S7 spikes; `atmosify play` now bitstreams natively) |
-| `packaging/linux/` | App icons (the menu entries are written by `install.sh`) |
+| `packaging/linux/` | App icons (the menu entry is written by `install.sh`) |
+| `docs/` | `shop-design.md` (the Store's design and as-built notes), `img/` (README screenshots) |
 
 Data: `~/.cache/atmosify/<blake3>/` (decoded audio, `stems/<model>-<fingerprint>-s<shifts>-o<overlap>/`),
 `~/.local/share/atmosify/{models/, cuda/, export-venv/, journal.jsonl, snapshots/}`,
@@ -252,11 +450,43 @@ Data: `~/.cache/atmosify/<blake3>/` (decoded audio, `stems/<model>-<fingerprint>
 `~/.local/share/atmosify/shop/` (library, wants, queue, prices, AWS ledger, `incoming/`) and the
 Store browser's profile (cookies, so stores remember you) in `~/.local/share/atmosify/store-web/`.
 
-## Status: the Player casts, v0.14
+## Status
+
+On the hardware: real Atmos from the PC lit the V6A's front heights (v0.11, where the first
+listen's asks, more separation and no added reverb, were answered), and a render cast through the
+TV reached the V6A as DD+ Atmos (v0.14). Each release below says what was tested, on what, and
+what wasn't yet.
+
+<details>
+<summary><b>The Store</b> (shop design v0.6): search, buy in the app, atmosify, play</summary>
+
+<br>
+
+The design doc's version table, [`docs/shop-design.md`](docs/shop-design.md), says what each step
+verified. In short:
+
+- **The Downloads inbox** (S-A) was verified end to end in a scratch home: an untagged DJ-store WAV,
+  an album ZIP with cover, a Firefox `.part` download, a rejected MP3 and a skipped clip; four
+  5.1.2-RH renders, then one real-Atmos clip through AWS.
+- **The Store tab** was verified headless: search with cover art and Bandcamp prices, the Library
+  listing, and a download filed with its Want's name and rendered with its recipe, then shown ✓
+  with ▶ Play.
+- **The store's pages in a panel** (XWayland) were verified on Xvfb with XTest clicks and keys:
+  Buy puts the real Bandcamp page in the panel, typing reaches it, and a download in the panel was
+  filed and queued with the Store's recipe.
+- **In use:** songs bought on Bandcamp and on Beatport (with the FLAC upgrade), filed and rendered
+  as Atmos.
+
+</details>
+
+<details>
+<summary><b>v0.14</b>: the Library casts</summary>
+
+<br>
 
 Working and tested:
 
-- **Cast output** in the Player and `atmosify cast` (DESIGN §14.4, D23), in `crates/engine/src/cast/`:
+- **Cast output** in the Library and `atmosify cast` (DESIGN §14.4, D23), in `crates/engine/src/cast/`:
   Avahi discovery, the token-guarded range HTTP server, and a hand-written Cast v2 client (TLS +
   protobuf framing + the Default Media Receiver).
   - **On the hardware (2026-12-21):** `atmosify cast play` of an `[Atmos 5.1.2-FH].mp4` to the
@@ -265,15 +495,20 @@ Working and tested:
   - Unit-tested: frames split across reads, Avahi's escaping, byte ranges, and over loopback that the
     server serves published files with ranges and refuses everything else.
   - `cast list` finds 77" OLED (S90HD), Garage (E55-E1) and Gym (V435-G0).
-  - The Player lists the Cast devices and selects one (screenshot hook `ATMOSIFY_SHOT_DEVICE=NAME`).
+  - The Library lists the Cast devices and selects one (screenshot hook `ATMOSIFY_SHOT_DEVICE=NAME`).
 
 Not yet:
 
-- Pause, seek, *Continue* and the volume slider haven't been tried from the Player GUI (the hardware
+- Pause, seek, *Continue* and the volume slider haven't been tried from the GUI (the hardware
   test was the CLI, which loads and plays).
 - Whether the TV's Cast volume (it reads 0 % while passing audio to the AVR) does anything.
 
-## Status: Simple mode + Atmosify Player, v0.13
+</details>
+
+<details>
+<summary><b>v0.13</b>: Simple mode and the Atmosify Player (now the Library)</summary>
+
+<br>
 
 Working and tested:
 
@@ -299,7 +534,12 @@ Not yet:
 - One render per layout per song: Atmosifying a song again at another slider position overwrites the
   previous version.
 
-## Status: Phase 3 (structure-aware), v0.12
+</details>
+
+<details>
+<summary><b>v0.12</b>: Phase 3, structure-aware</summary>
+
+<br>
 
 Working and tested (DESIGN §7.6, §9.5):
 
@@ -326,7 +566,7 @@ Working and tested (DESIGN §7.6, §9.5):
     On 5.1.2-RH, which has no front heights, it doesn't fire.
   - New *Drop: cymbals overhead*.
   - Accents read the gain at each window, so they ride on the Director's automation.
-- **Timeline editor** and section panel (see GUI keys). The edited or imported structure is
+- **Timeline editor** and section panel (see [Keys](#keys)). The edited or imported structure is
   saved in projects. Sidecars record which structure drove the render (`structure`: source,
   tempo, sections).
 - **Import**: Atmosify JSON, All-In-One, SongFormer-style segment lists, Audacity label tracks.
@@ -340,7 +580,12 @@ Not yet:
 - Meters other than 4/4, tempo changes, painted-range accents, neural analysers in-process
   (they come in through the import).
 
-## Status: v0.11 tuning after the first real-Atmos listen
+</details>
+
+<details>
+<summary><b>v0.11</b>: tuning after the first real-Atmos listen</summary>
+
+<br>
 
 - The V6A showed DD+/Atmos and lit the front heights. Max Wow was "pretty good"; the asks were
   more separation and no added reverb.
@@ -351,9 +596,15 @@ Not yet:
   take the sides and rear, and their centre goes up to the front heights.
 - **Max Wow:** ambience 100% (was 150%), no Mirror, no anchor spill, Stem spread 100%. The
   "Vocal entry: reverb up" accent is off by default.
-- **Room-aware Atmos feed:** `atmos` renders 5.1.2-FH for the V6A (see above).
+- **Room-aware Atmos feed:** `atmos` renders 5.1.2-FH for the V6A (see
+  [Real Dolby Atmos](#real-dolby-atmos-aws-mediaconvert-design-133)).
 
-## Status: real Atmos export (Phase 5 helper, brought forward)
+</details>
+
+<details>
+<summary><b>Real Atmos export</b> (Phase 5 helper, brought forward)</summary>
+
+<br>
 
 Working and tested on AWS (2026-12-13):
 
@@ -368,7 +619,12 @@ Working and tested on AWS (2026-12-13):
 Not yet: object-based (ADM) input to MediaConvert; `--create` setup is written but untested,
 since the account already had the bucket and role.
 
-## Status: Phase 2 (stems)
+</details>
+
+<details>
+<summary><b>Phase 2</b>: stems</summary>
+
+<br>
 
 Working and tested (on top of Phase 1, below):
 
@@ -412,7 +668,12 @@ Not yet:
 - Per-layer 4-band EQ, compressor and reverb send (§12) are not in the panel yet.
 - BS-/Mel-RoFormer vocals, ensembles across model families; MUSDB18 separation regression.
 
-## Phase 1 (live MVP, DSP-only)
+</details>
+
+<details>
+<summary><b>Phase 1</b>: live MVP, DSP-only</summary>
+
+<br>
 
 Working and tested:
 
@@ -438,17 +699,33 @@ Not yet (by design phase, or simplified for now):
 - Knob edits re-render the whole song (debounced 150 ms), not the playhead region first.
 - One audio thread reads straight from the in-memory render (no streamer + `rtrb` ring).
 
-Debugging aids: `ATMOSIFY_SCREENSHOT=/tmp/x.ppm atmosify-gui song.flac` captures the window once
-loading, separation and rendering settle (`ATMOSIFY_SHOT_MODE=simple|advanced`,
-`ATMOSIFY_SHOT_FOLDER=/dir`, `ATMOSIFY_SHOT_OUTPUT=pcm|atmos|both`, `ATMOSIFY_SHOT_EXPORT=1`: press
-Atmosify and capture when it's done; `ATMOSIFY_SHOT_PRESET`, `ATMOSIFY_SHOT_SIDE=1`,
-`ATMOSIFY_SHOT_DIALOG=settings|qa|snapshot|models`, `ATMOSIFY_SHOT_LAYER=vocals`,
-`ATMOSIFY_SHOT_OPEN=per-layer`, `ATMOSIFY_SHOT_SECTION=3`, `ATMOSIFY_SHOT_SEEK=70`);
-`cargo run --release -p atmosify-engine --example layers -- song.flac stage 5.1.4 --stems` prints
-per-layer and per-object levels; `--example separate -- song.flac htdemucs_ft 2` times a
-separation without the cache; `--example structure -- song.flac` prints the per-bar novelty,
-stem activity, segment similarities and clusters behind the sections; `--example director --
-song.flac max-wow` times the directed scene (set `AT=80` to list the sends at 80 s). The Player has
-the same screenshot hook (`ATMOSIFY_SHOT_WAIT_NEW=1`: capture once a new render lands, for the
-GUI → Player flow; `ATMOSIFY_SHOT_NEW=1`, `ATMOSIFY_SHOT_SELECT=1`). `--example handoff -- hold hw:C,D &`
-then `-- take hw:C,D` checks the HDMI handoff with digital silence.
+</details>
+
+## Debugging aids
+
+**Screenshots without a human.** `ATMOSIFY_SCREENSHOT=/tmp/x.ppm atmosify-gui song.flac` captures
+the window once loading, separation and rendering settle, then exits. Under Xvfb, unset
+`WAYLAND_DISPLAY`; `WINIT_X11_SCALE_FACTOR=2` gives a 2× capture (how the images above were made).
+Set up the state first with:
+
+- `ATMOSIFY_SHOT_TAB=studio|store|library`, `ATMOSIFY_SHOT_SEARCH="…"` (run a Store search first)
+- `ATMOSIFY_SHOT_MODE=simple|advanced`, `ATMOSIFY_SHOT_PRESET`, `ATMOSIFY_SHOT_SIDE=1`
+- `ATMOSIFY_SHOT_DIALOG=settings|qa|snapshot|models|atmos`, `ATMOSIFY_SHOT_LAYER=vocals`,
+  `ATMOSIFY_SHOT_OPEN=per-layer`, `ATMOSIFY_SHOT_SECTION=3`, `ATMOSIFY_SHOT_SEEK=70`
+- `ATMOSIFY_SHOT_FOLDER=/dir`, `ATMOSIFY_SHOT_OUTPUT=pcm|atmos|both`, `ATMOSIFY_SHOT_EXPORT=1`
+  (press Atmosify and capture when it's done)
+
+The Library has the same hook (`atmosify-player`): `ATMOSIFY_SHOT_WAIT_NEW=1` captures once a new
+render lands, for the GUI → Library flow; also `ATMOSIFY_SHOT_NEW=1`, `ATMOSIFY_SHOT_SELECT=1` and
+`ATMOSIFY_SHOT_DEVICE=NAME`. `ATMOSIFY_SHOP_HOME=DIR` keeps the shop's config and state in `DIR`
+for trial runs.
+
+**Examples** (`cargo run --release -p atmosify-engine --example …`):
+
+- `layers -- song.flac stage 5.1.4 --stems` prints per-layer and per-object levels.
+- `separate -- song.flac htdemucs_ft 2` times a separation without the cache.
+- `structure -- song.flac` prints the per-bar novelty, stem activity, segment similarities and
+  clusters behind the sections.
+- `director -- song.flac max-wow` times the directed scene (set `AT=80` to list the sends at 80 s).
+- `handoff -- hold hw:C,D &` then `handoff -- take hw:C,D` checks the HDMI handoff with digital
+  silence.
