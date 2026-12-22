@@ -201,6 +201,10 @@ bitstreamed to the AVR (expect "Dolby Atmos"), PCM renders go out as 8-ch HDMI, 
 default* plays a stereo downmix. Pick the output at the top right; the Cast devices on the network
 are listed there too.
 
+🔀 next to ⏭ shuffles: every song once, in random order, starting from the one that's playing.
+⏮ goes back through what played, and a render that arrives joins the songs still to come. With
+*Continue* on it plays until each song has had its turn; ⏭ after that starts another round.
+
 > [!NOTE]
 > **Levels.** The AVR plays Atmos files at their dialnorm (≈ −31 LUFS), about 20 dB below the PCM
 > renders at the same volume. *Match levels* (on by default) turns PCM down to the same level, so

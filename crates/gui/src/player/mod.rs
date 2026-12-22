@@ -9,6 +9,7 @@
 //! Standalone: `atmosify-player [folder]` (default: the last folder, else `~/Music/atmosify`)
 
 mod output;
+mod shuffle;
 
 use crate::theme;
 
@@ -28,6 +29,7 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense
 use serde::{Deserialize, Serialize};
 
 use output::{BsRun, Decoded, Device, Msg};
+use shuffle::Shuffle;
 
 const SETTINGS_KEY: &str = "atmosify-player-settings";
 const EVICTED: &str = "Paused: Atmosify's live preview took the HDMI output";
@@ -41,11 +43,13 @@ struct Settings {
     match_level: bool,
     /// Play the next song when one ends.
     continue_play: bool,
+    /// ⏮, ⏭ and Continue go through the songs in random order.
+    shuffle: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { folder: None, device: Device::Auto, match_level: true, continue_play: true }
+        Settings { folder: None, device: Device::Auto, match_level: true, continue_play: true, shuffle: false }
     }
 }
 
@@ -172,6 +176,8 @@ pub(crate) struct PlayerApp {
     known: HashMap<PathBuf, SystemTime>,
     new_keys: HashSet<String>,
     selected: Option<String>,
+    /// The random order, followed while `settings.shuffle` is on.
+    shuffle: Shuffle,
     now: Option<Now>,
     run_seq: u64,
     bs_prev: Option<JoinHandle<()>>,
@@ -251,6 +257,7 @@ impl PlayerApp {
             known: HashMap::new(),
             new_keys: HashSet::new(),
             selected: None,
+            shuffle: Shuffle::default(),
             now: None,
             run_seq: 0,
             bs_prev: None,
@@ -409,6 +416,9 @@ impl PlayerApp {
         self.selected = Some(key.to_string());
         self.scroll_to = Some(key.to_string());
         self.new_keys.remove(key);
+        if self.settings.shuffle {
+            self.shuffle.started(key, &song_keys(&self.songs));
+        }
         self.now = Some(Now {
             key: key.to_string(),
             title: song.title.clone(),
@@ -453,7 +463,9 @@ impl PlayerApp {
     }
 
     fn play_selected_or_first(&mut self) {
-        let key = self.selected.clone().or_else(|| self.songs.first().map(|s| s.key.clone()));
+        let key = self.selected.clone().or_else(|| {
+            if self.settings.shuffle { self.shuffle.next_or_reshuffle(&song_keys(&self.songs)) } else { self.songs.first().map(|s| s.key.clone()) }
+        });
         if let Some(k) = key
             && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.immersive()))
         {
@@ -517,22 +529,45 @@ impl PlayerApp {
         }
     }
 
-    /// Next (or previous) song in the list, its preferred version.
+    /// ⏭ / ⏮: the next (or previous) song, its preferred version.
     fn skip(&mut self, delta: i64) {
-        let cur = self.now.as_ref().map(|n| n.key.clone()).or_else(|| self.selected.clone());
-        let i = cur.and_then(|k| self.songs.iter().position(|s| s.key == k));
-        let j = match i {
-            Some(i) => i as i64 + delta,
-            None => 0,
+        let key = if !self.settings.shuffle {
+            self.neighbour(delta)
+        } else if delta < 0 {
+            self.shuffle.previous(&song_keys(&self.songs))
+        } else {
+            self.shuffle.next_or_reshuffle(&song_keys(&self.songs))
         };
-        if j < 0 || j as usize >= self.songs.len() {
-            return;
+        self.play_preferred(key);
+    }
+
+    /// A song ended: with Continue on, play the next one (until the list, or the shuffled round, is over).
+    fn advance(&mut self) {
+        if self.settings.continue_play {
+            let key = if self.settings.shuffle { self.shuffle.next(&song_keys(&self.songs)) } else { self.neighbour(1) };
+            self.play_preferred(key);
         }
-        let s = &self.songs[j as usize];
-        let key = s.key.clone();
-        if let Some(idx) = s.preferred(self.settings.device.immersive()) {
-            self.play(&key, idx, 0.0, true);
+    }
+
+    /// The song `delta` rows from the current one in the list.
+    fn neighbour(&self, delta: i64) -> Option<String> {
+        let cur = self.now.as_ref().map(|n| &n.key).or(self.selected.as_ref());
+        let j = cur.and_then(|k| self.songs.iter().position(|s| &s.key == k)).map_or(0, |i| i as i64 + delta);
+        self.songs.get(usize::try_from(j).ok()?).map(|s| s.key.clone())
+    }
+
+    fn play_preferred(&mut self, key: Option<String>) {
+        if let Some(k) = key
+            && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.immersive()))
+        {
+            self.play(&k, i, 0.0, true);
         }
+    }
+
+    /// Shuffle on: a new random round from the song that's playing. Off: on down the list from it.
+    fn set_shuffle(&mut self, on: bool) {
+        self.settings.shuffle = on;
+        self.shuffle = Shuffle::starting_at(self.now.as_ref().map(|n| n.key.clone()));
     }
 
     fn set_device(&mut self, d: Device) {
@@ -619,9 +654,7 @@ impl PlayerApp {
                     cast::End::Finished => {
                         n.pos_s = n.duration_s;
                         n.state = State::Ended;
-                        if self.settings.continue_play {
-                            self.skip(1);
-                        }
+                        self.advance();
                     }
                     cast::End::Stopped => n.state = State::Paused,
                     cast::End::Interrupted(why) => {
@@ -696,9 +729,7 @@ impl PlayerApp {
                     match result {
                         Ok(()) if !stopped => {
                             n.state = State::Ended;
-                            if self.settings.continue_play {
-                                self.skip(1);
-                            }
+                            self.advance();
                         }
                         Ok(()) => n.state = State::Paused,
                         Err(e) => {
@@ -721,8 +752,8 @@ impl PlayerApp {
             n.state = State::Ended; // drops the player: the device is free again
             ended = true;
         }
-        if ended && self.settings.continue_play {
-            self.skip(1);
+        if ended {
+            self.advance();
         }
         // Atmosify's live preview took the HDMI output: the player already let go.
         if let Some(n) = self.now.as_mut()
@@ -1008,6 +1039,16 @@ impl PlayerApp {
             if ui.add(egui::Button::new(RichText::new("⏭").size(16.0)).min_size(vec2(34.0, 30.0))).on_hover_text("Next song").clicked() {
                 self.skip(1);
             }
+            let on = self.settings.shuffle;
+            let icon = RichText::new("🔀").size(16.0).color(if on { Color32::BLACK } else { theme::MUTED });
+            let mut b = egui::Button::new(icon).min_size(vec2(34.0, 30.0));
+            if on {
+                b = b.fill(theme::ACCENT);
+            }
+            let hover = if on { "Shuffle is on: every song once, in random order. Click to play in list order." } else { "Shuffle: play the songs in random order" };
+            if ui.add(b).on_hover_text(hover).clicked() {
+                self.set_shuffle(!on);
+            }
             if opening {
                 ui.add(egui::Spinner::new().size(16.0));
             }
@@ -1184,6 +1225,10 @@ impl PlayerApp {
             }
         });
     }
+}
+
+fn song_keys(songs: &[Song]) -> Vec<&str> {
+    songs.iter().map(|s| s.key.as_str()).collect()
 }
 
 fn render_details(ui: &mut Ui, r: &Render, dev: &Device, preferred: bool) {
