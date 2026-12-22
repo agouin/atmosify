@@ -18,6 +18,7 @@ pub mod library;
 pub mod panner;
 pub mod placement;
 pub mod playback;
+pub mod playlists;
 pub mod progress;
 pub mod qa;
 pub mod qc;
