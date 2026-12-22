@@ -12,6 +12,7 @@ mod app;
 mod checkout;
 #[allow(dead_code)]
 mod player;
+mod picker;
 mod room;
 mod simple;
 mod store_tab;
@@ -30,7 +31,7 @@ struct Gui {
     store: store_tab::StoreTab,
     /// The Atmosify folder the Library was last pointed at (either side may change it).
     synced_folder: std::path::PathBuf,
-    /// The queue window (Advanced mode, Library).
+    /// The queue window.
     queue_open: bool,
     /// Asking whether to quit while songs are still being atmosified.
     quit_dialog: bool,
@@ -151,6 +152,8 @@ impl eframe::App for Gui {
                 for (t, name) in [(Tab::Studio, "✦ Studio"), (Tab::Store, "🛒 Store"), (Tab::Library, "▶ Library")] {
                     if ui.selectable_label(app.settings.tab == t, egui::RichText::new(name).size(15.0)).clicked() {
                         app.settings.tab = t;
+                        // Left open, it would keep the store's page hidden.
+                        self.queue_open &= t != Tab::Store;
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -160,10 +163,7 @@ impl eframe::App for Gui {
                         text.push_str(&format!(" · ⚠ {stuck}"));
                     }
                     let color = if stuck > 0 { theme::WARN } else if n > 0 { theme::ACCENT } else { theme::MUTED };
-                    // The Store lists the queue under Activity (and its page would cover a window).
-                    if app.settings.tab == Tab::Store {
-                        ui.label(egui::RichText::new(text).color(color)).on_hover_text("Listed under Activity");
-                    } else if ui.selectable_label(self.queue_open, egui::RichText::new(text).color(color)).on_hover_text("Songs from the Studio and the Store, rendered one at a time in order").clicked() {
+                    if ui.selectable_label(self.queue_open, egui::RichText::new(text).color(color)).on_hover_text("Songs from the Studio and the Store, rendered one at a time in order").clicked() {
                         self.queue_open = !self.queue_open;
                     }
                 });
@@ -193,13 +193,14 @@ impl eframe::App for Gui {
                     views::loading_overlay(&ctx, app);
                 }
             }
-            Tab::Store => self.store.show(ui, app, frame, self.quit_dialog),
+            // The store's page is a window of its own, over anything drawn here: it hides meanwhile.
+            Tab::Store => self.store.show(ui, app, frame, self.quit_dialog || self.queue_open),
             Tab::Library => {
                 self.library.keyboard(&ctx);
                 self.library.show(ui);
             }
         }
-        if self.queue_open && app.settings.tab != Tab::Store {
+        if self.queue_open {
             let mut open = true;
             egui::Window::new("Queue").open(&mut open).collapsible(false).default_width(420.0).anchor(egui::Align2::RIGHT_TOP, [-10.0, 44.0]).show(&ctx, |ui| {
                 egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| self.store.queue_ui(ui));

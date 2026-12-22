@@ -53,7 +53,7 @@ pub enum Msg {
 pub struct Worker {
     tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
-    ctx: eframe::egui::Context,
+    pub ctx: eframe::egui::Context,
 }
 
 fn err_text(e: anyhow::Error) -> String {

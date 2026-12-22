@@ -19,10 +19,24 @@ use atmosify_shop::queue::{Job, Studio, StudioSong};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
+use crate::picker::Picker;
 use crate::worker::{Msg, RenderInfo, SongInfo, Worker};
 
 /// What the file dialog offers and a dropped folder is searched for.
 pub const AUDIO_EXT: &[&str] = &["flac", "wav", "mp3", "ogg", "opus", "m4a", "aac", "aiff", "aif", "alac", "wv", "ape"];
+
+/// What an open file chooser is for. Saves carry what was there when it opened.
+enum Choice {
+    Folder,
+    Open,
+    Add,
+    /// For the song at this path.
+    ImportAnalysis(PathBuf),
+    ExportAnalysis(Arc<Analysis>),
+    SaveProject(Box<Project>),
+    LoadProject,
+    Room,
+}
 
 /// A song selected in the Studio.
 pub struct Pick {
@@ -311,6 +325,7 @@ pub struct App {
     pub character: f32,
 
     pub worker: Worker,
+    picker: Picker<Choice>,
     /// The songs Atmosify / Render queues, all with the current settings.
     pub picks: Vec<Pick>,
     /// The song open (or opening) for the preview: one of `picks`.
@@ -426,6 +441,7 @@ impl App {
             room,
             settings,
             worker: Worker::new(cc.egui_ctx.clone()),
+            picker: Picker::default(),
             picks: vec![],
             open_path: None,
             outbox: vec![],
@@ -489,9 +505,48 @@ impl App {
     pub fn pick_folder(&mut self) {
         let cur = self.folder();
         let start = if cur.is_dir() { cur } else { cur.parent().map(Path::to_path_buf).unwrap_or_else(default_music_dir) };
-        if let Some(d) = rfd::FileDialog::new().set_directory(start).pick_folder() {
-            self.settings.folder = Some(d);
-            self.settings.export_dir = None;
+        self.choose(Choice::Folder, move || rfd::FileDialog::new().set_directory(start).pick_folder().map(|d| vec![d]));
+    }
+
+    /// Open a file chooser; `chosen` gets the answer in a later frame.
+    fn choose(&mut self, what: Choice, run: impl FnOnce() -> Option<Vec<PathBuf>> + Send + 'static) {
+        if !self.picker.show(&self.worker.ctx, what, run) {
+            self.toast("A file chooser is already open");
+        }
+    }
+
+    /// A chooser was answered. The app stayed usable meanwhile, so the song may have changed.
+    fn chosen(&mut self, what: Choice, paths: Vec<PathBuf>) {
+        let first = paths[0].clone();
+        match what {
+            Choice::Folder => {
+                self.settings.folder = Some(first);
+                self.settings.export_dir = None;
+            }
+            Choice::Open => self.open_many(paths),
+            Choice::Add => self.add_songs(paths),
+            Choice::ImportAnalysis(song) => {
+                if self.open_path.as_ref() == Some(&song) {
+                    self.import_analysis(&first);
+                } else {
+                    self.error("Import: that song isn't open any more");
+                }
+            }
+            Choice::ExportAnalysis(a) => match serde_json::to_string_pretty(&*a).map_err(std::io::Error::other).and_then(|t| std::fs::write(&first, t)) {
+                Ok(()) => self.toast(format!("Saved {}", first.display())),
+                Err(e) => self.error(format!("Export analysis: {e}")),
+            },
+            Choice::SaveProject(proj) => match proj.save(&first) {
+                Ok(()) => {
+                    self.toast(format!("Saved {}", first.display()));
+                    if self.open_path.as_ref() == Some(&proj.input) {
+                        self.project_path = Some(first);
+                    }
+                }
+                Err(e) => self.error(format!("Saving project: {e}")),
+            },
+            Choice::LoadProject => self.load_project(first),
+            Choice::Room => self.load_room(first),
         }
     }
 
@@ -522,25 +577,19 @@ impl App {
 
     // ── Track ───────────────────────────────────────────────────────────────────
 
-    fn song_dialog(&self) -> Option<Vec<PathBuf>> {
-        rfd::FileDialog::new()
-            .add_filter("Audio", AUDIO_EXT)
-            .set_directory(self.settings.last_dir.clone().filter(|p| p.is_dir()).unwrap_or_else(default_music_dir))
-            .pick_files()
+    fn song_dialog(&mut self, what: Choice) {
+        let dir = self.settings.last_dir.clone().filter(|p| p.is_dir()).unwrap_or_else(default_music_dir);
+        self.choose(what, move || rfd::FileDialog::new().add_filter("Audio", AUDIO_EXT).set_directory(dir).pick_files());
     }
 
     /// Choose one song, or several to atmosify alike.
     pub fn open_dialog(&mut self) {
-        if let Some(p) = self.song_dialog() {
-            self.open_many(p);
-        }
+        self.song_dialog(Choice::Open);
     }
 
     /// Choose more songs for the current selection.
     pub fn add_dialog(&mut self) {
-        if let Some(p) = self.song_dialog() {
-            self.add_songs(p);
-        }
+        self.song_dialog(Choice::Add);
     }
 
     /// Open a song (or project), replacing the selection.
@@ -763,9 +812,16 @@ impl App {
     }
 
     pub fn import_analysis_dialog(&mut self) {
+        let Some(track) = &self.track else { return };
+        let song = track.path.clone();
+        self.choose(Choice::ImportAnalysis(song), || {
+            rfd::FileDialog::new().add_filter("Analysis (JSON, Audacity labels)", &["json", "txt", "lab"]).pick_file().map(|p| vec![p])
+        });
+    }
+
+    fn import_analysis(&mut self, path: &Path) {
         let Some(track) = self.track.clone() else { return };
-        let Some(path) = rfd::FileDialog::new().add_filter("Analysis (JSON, Audacity labels)", &["json", "txt", "lab"]).pick_file() else { return };
-        match atmosify_engine::analysis::import::import(&path, track.audio.duration_s()) {
+        match atmosify_engine::analysis::import::import(path, track.audio.duration_s()) {
             Ok(imp) => {
                 let fmt = imp.format;
                 let a = imp.apply(&track.analysis());
@@ -782,17 +838,10 @@ impl App {
     pub fn export_analysis_dialog(&mut self) {
         let (Some(track), Some(a)) = (self.track.clone(), self.analysis()) else { return };
         let stem = track.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let Some(path) = rfd::FileDialog::new()
-            .set_directory(track.path.parent().unwrap_or(std::path::Path::new(".")))
-            .set_file_name(format!("{stem}.analysis.json"))
-            .save_file()
-        else {
-            return;
-        };
-        match serde_json::to_string_pretty(&*a).map_err(std::io::Error::other).and_then(|t| std::fs::write(&path, t)) {
-            Ok(()) => self.toast(format!("Saved {}", path.display())),
-            Err(e) => self.error(format!("Export analysis: {e}")),
-        }
+        let dir = track.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        self.choose(Choice::ExportAnalysis(a), move || {
+            rfd::FileDialog::new().set_directory(dir).set_file_name(format!("{stem}.analysis.json")).save_file().map(|p| vec![p])
+        });
     }
 
     // ── Presets & knobs ─────────────────────────────────────────────────────────
@@ -1347,13 +1396,6 @@ impl App {
     pub fn save_project(&mut self) {
         let Some(t) = &self.track else { return };
         let default = Project::path_for(&t.path);
-        let Some(path) = rfd::FileDialog::new()
-            .set_directory(default.parent().unwrap_or(std::path::Path::new(".")))
-            .set_file_name(default.file_name().unwrap_or_default().to_string_lossy())
-            .save_file()
-        else {
-            return;
-        };
         let proj = Project {
             input: t.path.clone(),
             input_hash: t.hash.clone(),
@@ -1370,19 +1412,13 @@ impl App {
             accents: (self.edits.accents != atmosify_core::accents::builtin()).then(|| self.edits.accents.clone()),
             analysis: self.edits.analysis.as_deref().cloned(),
         };
-        match proj.save(&path) {
-            Ok(()) => {
-                self.project_path = Some(path.clone());
-                self.toast(format!("Saved {}", path.display()));
-            }
-            Err(e) => self.error(format!("Saving project: {e}")),
-        }
+        let dir = default.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let name = default.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.choose(Choice::SaveProject(Box::new(proj)), move || rfd::FileDialog::new().set_directory(dir).set_file_name(name).save_file().map(|p| vec![p]));
     }
 
     pub fn load_project_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Atmosify project", &["toml"]).pick_file() {
-            self.load_project(p);
-        }
+        self.choose(Choice::LoadProject, || rfd::FileDialog::new().add_filter("Atmosify project", &["toml"]).pick_file().map(|p| vec![p]));
     }
 
     fn load_project(&mut self, path: PathBuf) {
@@ -1409,17 +1445,19 @@ impl App {
     }
 
     pub fn load_room_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Room profile", &["toml"]).pick_file() {
-            match RoomProfile::load(&p) {
-                Ok(r) => {
-                    self.room = r;
-                    self.settings.room_path = Some(p);
-                    self.stop_playback();
-                    self.bufs = None;
-                    self.mark_dirty();
-                }
-                Err(e) => self.error(format!("Room profile: {e}")),
+        self.choose(Choice::Room, || rfd::FileDialog::new().add_filter("Room profile", &["toml"]).pick_file().map(|p| vec![p]));
+    }
+
+    fn load_room(&mut self, p: PathBuf) {
+        match RoomProfile::load(&p) {
+            Ok(r) => {
+                self.room = r;
+                self.settings.room_path = Some(p);
+                self.stop_playback();
+                self.bufs = None;
+                self.mark_dirty();
             }
+            Err(e) => self.error(format!("Room profile: {e}")),
         }
     }
 
@@ -1434,6 +1472,9 @@ impl App {
     // ── Per-frame logic ─────────────────────────────────────────────────────────
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        if let Some((what, paths)) = self.picker.poll() {
+            self.chosen(what, paths);
+        }
         while let Ok(msg) = self.worker.rx.try_recv() {
             match msg {
                 Msg::Loaded { seq, result } if seq == self.load_gen => {

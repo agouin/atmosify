@@ -12,6 +12,7 @@ mod output;
 mod playlists;
 mod shuffle;
 
+use crate::picker::Picker;
 use crate::theme;
 
 use std::collections::{HashMap, HashSet};
@@ -203,6 +204,7 @@ pub(crate) struct PlayerApp {
     /// Seek-bar drag in progress (seconds), committed on release.
     drag_s: Option<f64>,
     ctx: egui::Context,
+    picker: Picker<()>,
 }
 
 /// Poll the folder every second (and at once when it changes); send the songs when they change.
@@ -294,6 +296,7 @@ impl PlayerApp {
             confirm_loud: None,
             drag_s: None,
             ctx: ctx.clone(),
+            picker: Picker::default(),
         }
     }
 
@@ -383,9 +386,7 @@ impl PlayerApp {
     fn pick_folder(&mut self) {
         let cur = self.folder();
         let start = if cur.is_dir() { cur } else { cur.parent().map(Path::to_path_buf).unwrap_or_default() };
-        if let Some(d) = rfd::FileDialog::new().set_directory(start).pick_folder() {
-            self.change_folder(d);
-        }
+        self.picker.show(&self.ctx, (), move || rfd::FileDialog::new().set_directory(start).pick_folder().map(|d| vec![d]));
     }
 
     fn rescan_devices(&mut self) {
@@ -719,6 +720,9 @@ impl PlayerApp {
     }
 
     pub(crate) fn poll(&mut self) {
+        if let Some((_, d)) = self.picker.poll() {
+            self.change_folder(d[0].clone());
+        }
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Scanned(songs) => self.on_scanned(songs),

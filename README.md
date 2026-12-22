@@ -154,8 +154,8 @@ preview it, ✕ leaves it out. All of them get the same treatment: slider, *Make
 knobs and per-layer edits (a structure edited on the timeline applies to its own song only).
 
 **The queue** is shared by the Studio, the Store and the Downloads inbox: one song at a time, first
-in, first out. *Queue* at the top right shows it from the Studio and the Library; the Store lists it under
-Activity. Changing the slider later doesn't touch what's already queued. A waiting song can be
+in, first out. *Queue* at the top right shows it from any tab (the Store's page hides while it's open).
+Finished songs stay listed for 12 hours, the latest ten. Changing the slider later doesn't touch what's already queued. A waiting song can be
 taken off, a running one cancelled, and a failed one retried (at the end of the queue). It survives
 quitting the app.
 
