@@ -804,7 +804,7 @@ A second, small app (`atmosify-player [folder]`, also *▶ Player* in Simple mod
 │   Max Wow · 3:22 · just now                                                                            │
 │   Bad Computer - New Dawn                                                         [Atmos 5.1.2-FH]      │
 ├────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ ⏮ (▶) ⏭  1:12 ━━━━━━━━━●━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 3:22                                            │
+│ ⏮ (▶) ⏭ 🔀  1:12 ━━━━━━●━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 3:22                                            │
 │ Bad Computer - Can't Heal You · Atmos 5.1.2-FH                              ☑ Match levels  ☑ Continue │
 │ eac3 (Dolby Digital Plus + Dolby Atmos) · hdmi:CARD=NVidia,DEV=1 … · expect “Dolby Atmos” on the AVR   │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -814,6 +814,7 @@ A second, small app (`atmosify-player [folder]`, also *▶ Player* in Simple mod
   - Dolby (`.mp4` DD+JOC, AC-3, TrueHD) on HDMI → IEC 61937 bitstream; the AVR decodes and renders it. Pause stops the stream; resume and seek restart ffmpeg at the position (`-ss`, then codec-frame copy into the `spdif` muxer; verified exact).
   - PCM on HDMI → the sidecar's layout (5.1.2-RH: a standard 7.1 file) with its channel map, exclusive, as the live path (§11.1).
   - Anything on the system default → ffmpeg's stereo downmix (an Atmos file plays its 5.1 bed).
+- **Shuffle** (`player/shuffle.rs`, off by default, remembered): ⏮, ⏭ and *Continue* follow a random round, each song once. It starts from the playing song, keeps a history for ⏮, and puts new renders at random among those to come. A song picked from the list isn't repeated later in the round. *Continue* stops at the round's end, as it does at the end of the list; ⏭ starts a new round.
 - **Levels:** the AVR plays an Atmos file at its dialnorm. MediaConvert sets that from the measured loudness, so the file comes out near −31 LUFS whatever its master, about 20 dB below a −9 LUFS PCM render at the same volume. *Match levels* (default on) turns PCM down to −31 LUFS (attenuation only; bitstreams can't be touched and are already there). Off, PCM is bit-perfect, and a version more than 10 dB louder than the last one asks first.
 - **Cast (v0.14, D23):** Google Cast devices on the network are outputs too (*Cast* in the Output menu; ⟳ searches again). The Player sends the render **as it is**: the device fetches the file from the Player's media server and decodes it itself, or (a TV on eARC with its audio output set to *Pass-through/Auto*) hands the DD+JOC stream to the AVR, which then shows "Dolby Atmos" (verified on the S90H → V6A, 2026-12-21). So Atmos is the preferred version on Cast, as on HDMI. Nothing is downmixed or transcoded: a destination that can only take stereo (the Yamahas' network inputs) is not offered.
   - **Discovery:** `avahi-browse` for `_googlecast._tcp` (the system mDNS daemon, a subprocess like ffmpeg). A chosen device is remembered by its Cast id and found again if its address changes.
