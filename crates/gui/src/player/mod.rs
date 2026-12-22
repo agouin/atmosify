@@ -9,6 +9,7 @@
 //! Standalone: `atmosify-player [folder]` (default: the last folder, else `~/Music/atmosify`)
 
 mod output;
+mod playlists;
 mod shuffle;
 
 use crate::theme;
@@ -24,6 +25,7 @@ use atmosify_engine::hdmi::{self, HdmiPcm};
 use atmosify_engine::ingest::fmt_time;
 use atmosify_engine::library::{Render, Scanner, Song};
 use atmosify_engine::playback::Player;
+use atmosify_engine::playlists::Playlists;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -45,11 +47,13 @@ struct Settings {
     continue_play: bool,
     /// ⏮, ⏭ and Continue go through the songs in random order.
     shuffle: bool,
+    /// The playlist on screen (`None`: all songs).
+    playlist: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { folder: None, device: Device::Auto, match_level: true, continue_play: true, shuffle: false }
+        Settings { folder: None, device: Device::Auto, match_level: true, continue_play: true, shuffle: false, playlist: None }
     }
 }
 
@@ -178,6 +182,12 @@ pub(crate) struct PlayerApp {
     selected: Option<String>,
     /// The random order, followed while `settings.shuffle` is on.
     shuffle: Shuffle,
+    playlists: Playlists,
+    /// The playlist ⏮, ⏭ and Continue follow (`None`: all songs): the list the song was started from.
+    queue: Option<String>,
+    /// Where the playing song was in that list, once it has been removed from it.
+    gap: Option<usize>,
+    dialog: Option<playlists::Dialog>,
     now: Option<Now>,
     run_seq: u64,
     bs_prev: Option<JoinHandle<()>>,
@@ -188,8 +198,8 @@ pub(crate) struct PlayerApp {
     toasts: Vec<Toast>,
     /// Loudness (as heard) of the last thing played, for the loud-jump guard.
     last_heard: Option<f32>,
-    /// (song, render, jump dB) waiting for "play anyway".
-    confirm_loud: Option<(String, usize, f32)>,
+    /// (list, song, render, jump dB) waiting for "play anyway".
+    confirm_loud: Option<(Option<String>, String, usize, f32)>,
     /// Seek-bar drag in progress (seconds), committed on release.
     drag_s: Option<f64>,
     ctx: egui::Context,
@@ -203,7 +213,17 @@ fn spawn_scanner(folder: PathBuf, tx: Sender<Msg>, ctx: egui::Context) -> Sender
         .spawn(move || {
             let mut sc = Scanner::new(folder);
             let mut first = true;
+            let mut lists = None;
             loop {
+                // Playlists edited here or by another window.
+                let stamp = atmosify_engine::playlists::stamp(sc.root());
+                if first || stamp != lists {
+                    lists = stamp;
+                    if tx.send(Msg::PlaylistsChanged).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
                 let changed = sc.scan();
                 let probed = sc.probe_some(6);
                 if changed || probed > 0 || first {
@@ -258,6 +278,10 @@ impl PlayerApp {
             new_keys: HashSet::new(),
             selected: None,
             shuffle: Shuffle::default(),
+            playlists: Playlists::default(),
+            queue: None,
+            gap: None,
+            dialog: None,
             now: None,
             run_seq: 0,
             bs_prev: None,
@@ -282,11 +306,21 @@ impl PlayerApp {
         if self.settings.folder.as_ref() == Some(&d) {
             return;
         }
+        self.change_folder(d);
+    }
+
+    fn change_folder(&mut self, d: PathBuf) {
         self.settings.folder = Some(d.clone());
         self.songs.clear();
         self.known.clear();
         self.new_keys.clear();
         self.scanned = false;
+        // The playlists are the folder's too.
+        self.playlists = Playlists::default();
+        self.settings.playlist = None;
+        self.set_queue(None);
+        self.gap = None;
+        self.dialog = None;
         let _ = self.scan_tx.send(d);
     }
 
@@ -297,7 +331,8 @@ impl PlayerApp {
             Some((key, i)) => {
                 self.pending_play = None;
                 self.selected = Some(key.clone());
-                self.play(&key, i, 0.0, false);
+                self.settings.playlist = None;
+                self.play(None, &key, i, 0.0, false);
             }
             None => self.pending_play = Some(path.to_path_buf()),
         }
@@ -316,8 +351,10 @@ impl PlayerApp {
             self.transport(ui);
             ui.add_space(6.0);
         });
+        egui::Panel::left("player-playlists").default_size(190.0).size_range(130.0..=340.0).show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::default().show(ui, |ui| self.list(ui));
         self.dialogs(&ctx);
+        self.playlist_dialog(&ctx);
         self.toasts(&ctx);
     }
 
@@ -347,12 +384,7 @@ impl PlayerApp {
         let cur = self.folder();
         let start = if cur.is_dir() { cur } else { cur.parent().map(Path::to_path_buf).unwrap_or_default() };
         if let Some(d) = rfd::FileDialog::new().set_directory(start).pick_folder() {
-            self.settings.folder = Some(d.clone());
-            self.songs.clear();
-            self.known.clear();
-            self.new_keys.clear();
-            self.scanned = false;
-            let _ = self.scan_tx.send(d);
+            self.change_folder(d);
         }
     }
 
@@ -384,8 +416,9 @@ impl PlayerApp {
         self.cast_volume = None;
     }
 
-    /// Play `song`'s render `idx` from `start_s`. `force` skips the loud-jump guard.
-    fn play(&mut self, key: &str, idx: usize, start_s: f64, force: bool) {
+    /// Play `song`'s render `idx` from `start_s`, then go on through `list` (a playlist, or all
+    /// songs). `force` skips the loud-jump guard.
+    fn play(&mut self, list: Option<String>, key: &str, idx: usize, start_s: f64, force: bool) {
         let Some(song) = self.song(key).cloned() else { return };
         let Some(r) = song.renders.get(idx).cloned() else { return };
         let dev = self.settings.device.clone();
@@ -401,7 +434,7 @@ impl PlayerApp {
             && let (Some(h), Some(last)) = (heard, self.last_heard)
             && h - last > 10.0
         {
-            self.confirm_loud = Some((key.to_string(), idx, h - last));
+            self.confirm_loud = Some((list, key.to_string(), idx, h - last));
             return;
         }
         // The next song on the same cast device: its LOAD replaces this one (closing the
@@ -416,8 +449,11 @@ impl PlayerApp {
         self.selected = Some(key.to_string());
         self.scroll_to = Some(key.to_string());
         self.new_keys.remove(key);
+        self.set_queue(list);
+        self.gap = None;
         if self.settings.shuffle {
-            self.shuffle.started(key, &song_keys(&self.songs));
+            let songs = self.songs_in(self.queue.as_deref());
+            self.shuffle.started(key, &song_keys(&songs));
         }
         self.now = Some(Now {
             key: key.to_string(),
@@ -462,14 +498,28 @@ impl PlayerApp {
         }
     }
 
+    /// Play a song's preferred version, then go on through `list`.
+    fn play_from(&mut self, list: Option<String>, key: &str) {
+        if let Some(i) = self.song(key).and_then(|s| s.preferred(self.settings.device.immersive())) {
+            self.play(list, key, i, 0.0, false);
+        }
+    }
+
+    /// The selected song, if it's in the list on screen.
+    fn selected_in_view(&self) -> Option<String> {
+        let songs = self.songs_in(self.view().as_deref());
+        self.selected.clone().filter(|k| songs.iter().any(|s| &s.key == k))
+    }
+
     fn play_selected_or_first(&mut self) {
-        let key = self.selected.clone().or_else(|| {
-            if self.settings.shuffle { self.shuffle.next_or_reshuffle(&song_keys(&self.songs)) } else { self.songs.first().map(|s| s.key.clone()) }
+        let list = self.view();
+        self.set_queue(list.clone());
+        let key = self.selected_in_view().or_else(|| {
+            let songs = self.songs_in(list.as_deref());
+            if self.settings.shuffle { self.shuffle.next_or_reshuffle(&song_keys(&songs)) } else { songs.first().map(|s| s.key.clone()) }
         });
-        if let Some(k) = key
-            && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.immersive()))
-        {
-            self.play(&k, i, 0.0, false);
+        if let Some(k) = key {
+            self.play_from(list, &k);
         }
     }
 
@@ -508,7 +558,7 @@ impl PlayerApp {
                 let (key, render) = (n.key.clone(), n.render.sidecar.clone());
                 let idx = self.song(&key).and_then(|s| s.renders.iter().position(|r| r.sidecar == render));
                 if let Some(i) = idx {
-                    self.play(&key, i, 0.0, true);
+                    self.play(self.queue.clone(), &key, i, 0.0, true);
                 }
             }
         }
@@ -531,12 +581,16 @@ impl PlayerApp {
 
     /// ⏭ / ⏮: the next (or previous) song, its preferred version.
     fn skip(&mut self, delta: i64) {
+        if self.now.is_none() {
+            self.set_queue(self.view());
+        }
+        let songs = self.songs_in(self.queue.as_deref());
         let key = if !self.settings.shuffle {
             self.neighbour(delta)
         } else if delta < 0 {
-            self.shuffle.previous(&song_keys(&self.songs))
+            self.shuffle.previous(&song_keys(&songs))
         } else {
-            self.shuffle.next_or_reshuffle(&song_keys(&self.songs))
+            self.shuffle.next_or_reshuffle(&song_keys(&songs))
         };
         self.play_preferred(key);
     }
@@ -544,23 +598,17 @@ impl PlayerApp {
     /// A song ended: with Continue on, play the next one (until the list, or the shuffled round, is over).
     fn advance(&mut self) {
         if self.settings.continue_play {
-            let key = if self.settings.shuffle { self.shuffle.next(&song_keys(&self.songs)) } else { self.neighbour(1) };
+            let songs = self.songs_in(self.queue.as_deref());
+            let key = if self.settings.shuffle { self.shuffle.next(&song_keys(&songs)) } else { self.neighbour(1) };
             self.play_preferred(key);
         }
-    }
-
-    /// The song `delta` rows from the current one in the list.
-    fn neighbour(&self, delta: i64) -> Option<String> {
-        let cur = self.now.as_ref().map(|n| &n.key).or(self.selected.as_ref());
-        let j = cur.and_then(|k| self.songs.iter().position(|s| &s.key == k)).map_or(0, |i| i as i64 + delta);
-        self.songs.get(usize::try_from(j).ok()?).map(|s| s.key.clone())
     }
 
     fn play_preferred(&mut self, key: Option<String>) {
         if let Some(k) = key
             && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.immersive()))
         {
-            self.play(&k, i, 0.0, true);
+            self.play(self.queue.clone(), &k, i, 0.0, true);
         }
     }
 
@@ -580,7 +628,7 @@ impl PlayerApp {
             let (key, sc, pos, was) = (n.key.clone(), n.render.sidecar.clone(), n.position_s(), n.playing());
             self.stop_current();
             if was && let Some(i) = self.song(&key).and_then(|s| s.renders.iter().position(|r| r.sidecar == sc)) {
-                self.play(&key, i, pos, false);
+                self.play(self.queue.clone(), &key, i, pos, false);
             }
         }
     }
@@ -674,6 +722,7 @@ impl PlayerApp {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Scanned(songs) => self.on_scanned(songs),
+                Msg::PlaylistsChanged => self.load_playlists(),
                 Msg::CastFound(r) => match r {
                     Ok(found) => {
                         // A remembered device keeps its id; show its current name.
@@ -805,19 +854,19 @@ impl PlayerApp {
             self.toggle_pause();
         }
         if enter
-            && let Some(k) = self.selected.clone()
-            && let Some(i) = self.song(&k).and_then(|s| s.preferred(self.settings.device.immersive()))
+            && let Some(k) = self.selected_in_view()
         {
-            self.play(&k, i, 0.0, false);
+            self.play_from(self.view(), &k);
         }
         if up || down {
-            let i = self.selected.as_ref().and_then(|k| self.songs.iter().position(|s| &s.key == k));
+            let songs = self.songs_in(self.view().as_deref());
+            let i = self.selected.as_ref().and_then(|k| songs.iter().position(|s| &s.key == k));
             let j = match (i, up) {
                 (Some(i), true) => i.saturating_sub(1),
-                (Some(i), false) => (i + 1).min(self.songs.len().saturating_sub(1)),
+                (Some(i), false) => (i + 1).min(songs.len().saturating_sub(1)),
                 (None, _) => 0,
             };
-            self.selected = self.songs.get(j).map(|s| s.key.clone());
+            self.selected = songs.get(j).map(|s| s.key.clone());
         }
         if (left || right)
             && let Some(n) = &self.now
@@ -920,17 +969,28 @@ impl PlayerApp {
             });
             return;
         }
-        let songs = self.songs.clone();
+        let view = self.view();
+        let songs = self.songs_in(view.as_deref());
+        if let Some(name) = &view {
+            self.playlist_header(ui, name, &songs);
+            if songs.is_empty() {
+                ui.label(RichText::new("No songs in this playlist yet: click ➕ on a song in All songs to add it.").color(theme::MUTED));
+            }
+        }
         // Oldest first, newest at the bottom (the play order): stay at the bottom as songs arrive.
-        egui::ScrollArea::vertical().id_salt("songs").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("songs", &view)).auto_shrink([false, false]).stick_to_bottom(view.is_none()).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for (i, s) in songs.iter().enumerate() {
-                self.song_row(ui, s, i);
+                self.song_row(ui, s, i, view.as_deref());
+            }
+            if let Some(name) = &view {
+                self.missing_songs(ui, name);
             }
         });
     }
 
-    fn song_row(&mut self, ui: &mut Ui, s: &Song, i: usize) {
+    /// `view`: the playlist it's listed in (`None`: all songs).
+    fn song_row(&mut self, ui: &mut Ui, s: &Song, i: usize, view: Option<&str>) {
         let dev = self.settings.device.clone();
         let hdmi = dev.is_hdmi();
         let immersive = dev.immersive();
@@ -962,30 +1022,16 @@ impl PlayerApp {
         };
         ui.add_sized([16.0, 20.0], egui::Label::new(RichText::new(icon).color(theme::ACCENT)));
         let mut play_idx: Option<usize> = None;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&s.title).size(15.0).strong());
-                if self.new_keys.contains(&s.key) {
-                    ui.label(RichText::new(" NEW ").small().strong().color(Color32::BLACK).background_color(theme::ACCENT));
-                }
-            });
-            let newest = s.renders.iter().max_by_key(|r| r.finished);
-            let preset = newest.map(|r| r.info.preset.clone()).filter(|p| !p.is_empty());
-            let mut meta = vec![];
-            if let Some(p) = preset {
-                meta.push(p);
-            }
-            if let Some(d) = s.duration_s() {
-                meta.push(fmt_time(d));
-            }
-            meta.push(ago(s.newest));
-            ui.label(RichText::new(meta.join(" · ")).small().color(theme::MUTED));
-        });
+        let mut remove = false;
+        let now_sidecar = playing_here.map(|n| n.render.sidecar.clone());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if view.is_some() {
+                remove = ui.button("✖").on_hover_text("Remove from this playlist").clicked();
+            }
+            ui.menu_button("➕", |ui| self.song_menu(ui, s)).response.on_hover_text("Add to a playlist, or remove from one");
             let pref = s.preferred(immersive);
             for (j, r) in s.renders.iter().enumerate().rev() {
-                let now_this = playing_here.is_some_and(|n| n.render.sidecar == r.sidecar);
+                let now_this = now_sidecar.as_ref() == Some(&r.sidecar);
                 let color = if r.is_dolby() {
                     theme::HEIGHT
                 } else if r.channels() > 2 {
@@ -1004,13 +1050,43 @@ impl PlayerApp {
                     play_idx = Some(j);
                 }
             }
+            // The title gets what the buttons leave.
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.horizontal(|ui| {
+                        let new = self.new_keys.contains(&s.key);
+                        let title = egui::Label::new(RichText::new(&s.title).size(15.0).strong()).truncate();
+                        ui.scope(|ui| {
+                            ui.set_max_width(ui.available_width() - if new { 48.0 } else { 0.0 });
+                            ui.add(title);
+                        });
+                        if new {
+                            ui.label(RichText::new(" NEW ").small().strong().color(Color32::BLACK).background_color(theme::ACCENT));
+                        }
+                    });
+                    let newest = s.renders.iter().max_by_key(|r| r.finished);
+                    let preset = newest.map(|r| r.info.preset.clone()).filter(|p| !p.is_empty());
+                    let mut meta = vec![];
+                    if let Some(p) = preset {
+                        meta.push(p);
+                    }
+                    if let Some(d) = s.duration_s() {
+                        meta.push(fmt_time(d));
+                    }
+                    meta.push(ago(s.newest));
+                    ui.label(RichText::new(meta.join(" · ")).small().color(theme::MUTED));
+                });
+            });
         });
-        if let Some(j) = play_idx {
-            self.play(&s.key, j, 0.0, false);
+        resp.context_menu(|ui| self.song_menu(ui, s));
+        let list = view.map(str::to_string);
+        if remove && let Some(name) = view {
+            self.remove_from_playlist(name, &s.key);
+        } else if let Some(j) = play_idx {
+            self.play(list, &s.key, j, 0.0, false);
         } else if resp.double_clicked() {
-            if let Some(j) = s.preferred(immersive) {
-                self.play(&s.key, j, 0.0, false);
-            }
+            self.play_from(list, &s.key);
         } else if resp.clicked() {
             self.selected = Some(s.key.clone());
         }
@@ -1171,7 +1247,7 @@ impl PlayerApp {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some((key, idx, jump)) = self.confirm_loud.clone() else { return };
+        let Some((list, key, idx, jump)) = self.confirm_loud.clone() else { return };
         let casting = self.settings.device.is_cast();
         let mut open = true;
         let mut choice = 0;
@@ -1201,11 +1277,11 @@ impl PlayerApp {
             1 => {
                 self.confirm_loud = None;
                 self.settings.match_level = true;
-                self.play(&key, idx, 0.0, true);
+                self.play(list, &key, idx, 0.0, true);
             }
             2 => {
                 self.confirm_loud = None;
-                self.play(&key, idx, 0.0, true);
+                self.play(list, &key, idx, 0.0, true);
             }
             _ if !open => self.confirm_loud = None,
             _ => {}
@@ -1303,7 +1379,8 @@ fn meters(ui: &mut Ui, levels: &[f32], labels: &[String]) {
 /// captures the window once the folder is scanned and probed, then exits. `ATMOSIFY_SHOT_NEW=1`
 /// marks every song new; `ATMOSIFY_SHOT_SELECT=1` selects the first; `ATMOSIFY_SHOT_WAIT_NEW=1`
 /// waits until a render lands after start-up (the GUI → Player flow); `ATMOSIFY_SHOT_DEVICE=NAME`
-/// selects the Cast device NAME once the network search is done (nothing is cast).
+/// selects the Cast device NAME once the network search is done (nothing is cast);
+/// `ATMOSIFY_SHOT_PLAYLIST=NAME` shows that playlist.
 struct Shot {
     path: PathBuf,
     idle: u32,
@@ -1325,6 +1402,9 @@ impl Shot {
             }
             if std::env::var("ATMOSIFY_SHOT_SELECT").is_ok_and(|v| v == "1") {
                 app.selected = app.songs.first().map(|s| s.key.clone());
+            }
+            if let Ok(name) = std::env::var("ATMOSIFY_SHOT_PLAYLIST") {
+                app.settings.playlist = Some(name);
             }
             if let Some(name) = &want_cast
                 && let Some(d) = app.casts.iter().find(|d| d.name.eq_ignore_ascii_case(name))

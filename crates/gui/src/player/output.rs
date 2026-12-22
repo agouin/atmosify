@@ -110,6 +110,8 @@ pub enum Msg {
     /// `stopped`: by the Player (pause, seek, next) or, with `evicted`, by another app's request.
     BsEnded { run: u64, result: Result<(), String>, stopped: bool, evicted: bool },
     Scanned(Vec<atmosify_engine::library::Song>),
+    /// The folder's playlists were written (here or by another window).
+    PlaylistsChanged,
     /// From a cast session.
     Cast { run: u64, ev: cast::Event },
     /// Cast devices found (or why the search failed).

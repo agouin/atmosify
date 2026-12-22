@@ -205,6 +205,10 @@ are listed there too.
 ⏮ goes back through what played, and a render that arrives joins the songs still to come. With
 *Continue* on it plays until each song has had its turn; ⏭ after that starts another round.
 
+**Playlists** are on the left. *➕ New playlist* makes one; ➕ on a song (or a right-click) ticks the
+playlists it's in, and ✖ takes it off the playlist on screen. ⏮, ⏭, 🔀 and *Continue* stay in the
+playlist the song was started from. They are kept in `playlists.json` in the Atmosify folder.
+
 > [!NOTE]
 > **Levels.** The AVR plays Atmos files at their dialnorm (≈ −31 LUFS), about 20 dB below the PCM
 > renders at the same volume. *Match levels* (on by default) turns PCM down to the same level, so
@@ -720,8 +724,8 @@ Set up the state first with:
   (press Atmosify and capture when it's done)
 
 The Library has the same hook (`atmosify-player`): `ATMOSIFY_SHOT_WAIT_NEW=1` captures once a new
-render lands, for the GUI → Library flow; also `ATMOSIFY_SHOT_NEW=1`, `ATMOSIFY_SHOT_SELECT=1` and
-`ATMOSIFY_SHOT_DEVICE=NAME`. `ATMOSIFY_SHOP_HOME=DIR` keeps the shop's config and state in `DIR`
+render lands, for the GUI → Library flow; also `ATMOSIFY_SHOT_NEW=1`, `ATMOSIFY_SHOT_SELECT=1`,
+`ATMOSIFY_SHOT_PLAYLIST=NAME` and `ATMOSIFY_SHOT_DEVICE=NAME`. `ATMOSIFY_SHOP_HOME=DIR` keeps the shop's config and state in `DIR`
 for trial runs.
 
 **Examples** (`cargo run --release -p atmosify-engine --example …`):
