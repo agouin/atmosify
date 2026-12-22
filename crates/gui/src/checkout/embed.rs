@@ -3,7 +3,8 @@
 //! that isn't X11, `Browser::new` fails and the Store tab opens the checkout window instead.
 //!
 //! The page lives in a borderless GTK popup window that is reparented into the app window (an
-//! ordinary GTK toplevel keeps its frame clock, so WebKit paints; wry's own X11-child wrapper,
+//! ordinary GTK toplevel keeps its frame clock, so WebKit paints, once GTK is told not to wait for
+//! the compositor, which ignores child windows; wry's own X11-child wrapper,
 //! a foreign GDK window, has none and stays black). The Store tab `place`s it over the panel's
 //! rect each frame it's shown; `end_frame` hides it otherwise and pumps GTK (the app's frame loop
 //! is GTK's main loop here); clicks move the keyboard between the page and the app.
@@ -69,8 +70,13 @@ impl Browser {
             .with_html(WELCOME)
             .build_gtk(&vbox)
             .context("creating the store browser")?;
+        window.realize();
+        let xwin = window.window().and_then(|w| w.downcast::<gdkx11::X11Window>().ok()).context("the page's X window")?;
+        // The compositor only reports drawn frames for top-level windows: inside the app window,
+        // GTK would wait for the first one forever and the page would stay black.
+        xwin.set_frame_sync_enabled(false);
+        let xid = xwin.xid();
         window.show_all();
-        let xid = window.window().and_then(|w| w.downcast::<gdkx11::X11Window>().ok()).map(|w| w.xid()).context("the page's X window")?;
         // Into the app window, hidden until the Store tab places it.
         x.unmap(xid);
         x.reparent(xid, parent);
@@ -114,16 +120,15 @@ impl Browser {
     /// Draw the page over `rect` (points) this frame.
     pub fn place(&mut self, rect: egui::Rect, pixels_per_point: f32) {
         self.placed = true;
-        let r = [
-            (rect.min.x * pixels_per_point).round() as i32,
-            (rect.min.y * pixels_per_point).round() as i32,
-            (rect.width() * pixels_per_point).round().max(1.0) as i32,
-            (rect.height() * pixels_per_point).round().max(1.0) as i32,
-        ];
+        // X places windows in pixels, GTK sizes them in units of its own whole-number scale.
+        let scale = self.window.scale_factor().max(1);
+        let units = |points: f32| ((points * pixels_per_point).round() as i32 / scale).max(1);
+        let (w, h) = (units(rect.width()), units(rect.height()));
+        let r = [(rect.min.x * pixels_per_point).round() as i32, (rect.min.y * pixels_per_point).round() as i32, w * scale, h * scale];
         if self.rect != Some(r) {
             self.rect = Some(r);
             // GTK lays the page out at the new size; X places the window inside the app window.
-            self.window.resize(r[2], r[3]);
+            self.window.resize(w, h);
             self.x.move_resize(self.xid, r[0], r[1], r[2] as u32, r[3] as u32);
         }
         if !self.visible {

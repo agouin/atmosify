@@ -272,6 +272,11 @@ fn main() -> eframe::Result {
         unsafe {
             std::env::remove_var("WAYLAND_DISPLAY");
             std::env::set_var("GDK_BACKEND", "x11");
+            // On NVIDIA, WebKit can't allocate the GPU buffers it shares with GTK under X11
+            // ("Failed to create GBM buffer") and pages stay black: share them through memory.
+            if std::path::Path::new("/proc/driver/nvidia/version").exists() && std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none() {
+                std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
+            }
         }
     }
     tracing_subscriber::fmt()
