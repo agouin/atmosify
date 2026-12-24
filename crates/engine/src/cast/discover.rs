@@ -4,7 +4,7 @@
 
 use std::io::Read;
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -109,8 +109,28 @@ pub fn parse_avahi(text: &str) -> Vec<Destination> {
 
 /// Browse for Cast devices (≈ 1–3 s: Avahi answers from its cache and resolves the rest).
 pub fn discover(timeout: Duration) -> Result<Vec<Destination>> {
+    // `--no-db-lookup` keeps the service type raw (`_googlecast._tcp`), as `parse_avahi` expects.
+    // An Avahi built without gdbm has no type database and rejects the option: it needs none.
+    let (st, out, err) = browse(&["--no-db-lookup"], timeout)?;
+    let (st, out, err) = if rejects_no_db_lookup(st, &err) { browse(&[], timeout)? } else { (st, out, err) };
+    if let Some(st) = st
+        && !st.success()
+    {
+        bail!("avahi-browse failed ({st}): {} (is avahi-daemon running?)", err.trim());
+    }
+    Ok(parse_avahi(&out))
+}
+
+fn rejects_no_db_lookup(status: Option<ExitStatus>, stderr: &str) -> bool {
+    status.is_some_and(|s| !s.success()) && stderr.contains("no-db-lookup")
+}
+
+/// One `avahi-browse` run: its exit status (`None`: killed at the timeout), stdout and stderr.
+fn browse(extra: &[&str], timeout: Duration) -> Result<(Option<ExitStatus>, String, String)> {
     let mut child = Command::new("avahi-browse")
-        .args(["--resolve", "--parsable", "--terminate", "--no-db-lookup", "_googlecast._tcp"])
+        .args(["--resolve", "--parsable", "--terminate"])
+        .args(extra)
+        .arg("_googlecast._tcp")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -134,16 +154,13 @@ pub fn discover(timeout: Duration) -> Result<Vec<Destination>> {
         std::thread::sleep(Duration::from_millis(50));
     };
     let text = reader.join().unwrap_or_default();
-    if let Some(st) = status
-        && !st.success()
+    let mut err = String::new();
+    if status.is_some()
+        && let Some(mut e) = child.stderr.take()
     {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
-        bail!("avahi-browse failed ({st}): {} (is avahi-daemon running?)", err.trim());
+        let _ = e.read_to_string(&mut err);
     }
-    Ok(parse_avahi(&text))
+    Ok((status, text, err))
 }
 
 /// Find a device by its Cast id, else by its name (case-insensitive).
@@ -180,6 +197,16 @@ mod tests {
         assert_eq!(d[0].host, "192.168.1.35".parse::<IpAddr>().unwrap());
         assert_eq!(d[0].port, 8009);
         assert_eq!(d[1].name, "Gym");
+    }
+
+    #[test]
+    fn retries_only_when_the_option_is_rejected() {
+        use std::os::unix::process::ExitStatusExt;
+        let (ok, failed) = (ExitStatus::from_raw(0), ExitStatus::from_raw(1 << 8));
+        assert!(rejects_no_db_lookup(Some(failed), "avahi-browse: unrecognized option '--no-db-lookup'\n"));
+        assert!(!rejects_no_db_lookup(Some(failed), "Failed to create client object: Daemon not running\n"));
+        assert!(!rejects_no_db_lookup(Some(ok), ""));
+        assert!(!rejects_no_db_lookup(None, ""));
     }
 
     #[test]
