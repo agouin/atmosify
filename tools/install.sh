@@ -107,14 +107,15 @@ fi
 trap - EXIT
 
 # Launchers. Scripts rather than symlinks, so the binaries run from $LIB itself: ONNX Runtime
-# finds its provider libraries there.
+# finds its provider libraries there. They add $BIN to PATH (last, so system tools win): apps
+# started from the desktop menu may not have it, and ffmpeg/ffprobe can be installed there.
 for b in "${BINS[@]}"; do
     dest="$BIN/$b"
     if [[ -e "$dest" || -L "$dest" ]] && ! grep -qF "$MARK" "$dest" 2>/dev/null; then
         warn "replacing $dest (not installed by this script)"
     fi
     tmp="$(mktemp "$BIN/.$b.XXXXXX")"
-    printf '#!/bin/sh\n%s\nexec "%s" "$@"\n' "$MARK" "$LIB/$b" > "$tmp"
+    printf '#!/bin/sh\n%s\nPATH="$PATH:%s"; export PATH\nexec "%s" "$@"\n' "$MARK" "$BIN" "$LIB/$b" > "$tmp"
     chmod 755 "$tmp"
     mv -f "$tmp" "$dest"
 done
